@@ -823,7 +823,6 @@ DEFAULTS = {
     'sponsorblock': False,
     'playlist': 'Whole playlist',
     'cookies_browser': 'None',
-    'cookies_file': '',
     'rate_limit': '',
     'extra_args': '',
     'skip_existing': True,
@@ -1093,9 +1092,7 @@ def build_args(s):
     if s['sponsorblock']:
         args += ['--sponsorblock-remove', 'sponsor,selfpromo,interaction']
     args += ['--yes-playlist' if s['playlist'] == 'Whole playlist' else '--no-playlist']
-    if s.get('cookies_file', '').strip():
-        args += ['--cookies', s['cookies_file'].strip()]
-    elif s['cookies_browser'] != 'None':
+    if s['cookies_browser'] != 'None':
         args += ['--cookies-from-browser', s['cookies_browser']]
     if s['rate_limit'].strip():
         args += ['-r', s['rate_limit'].strip()]
@@ -1817,37 +1814,6 @@ def belongs_to_another(path, info):
             if os.path.normcase(e.get('path') or '') == here and e.get('archive'):
                 return e['archive'] != make_archive_id(ie, vid)
     return False
-
-
-# Sites you most often need a login for; used by the "Export my login" helper.
-COOKIE_SITES = {
-    'Twitch': ['twitch.tv'],
-    'Kick': ['kick.com'],
-    'YouTube': ['youtube.com', 'google.com'],
-    'Suno': ['suno.com'],
-}
-
-
-def export_cookies_to_file(browser, site_names, path):
-    """Read the login for the chosen sites from `browser` and write a cookies.txt at `path`.
-    Returns how many cookies were written. Raises on failure."""
-    from yt_dlp.cookies import YoutubeDLCookieJar, extract_cookies_from_browser
-    jar = extract_cookies_from_browser(browser, logger=GuiLogger(queue.Queue()))
-    wanted = tuple(d for name in site_names for d in COOKIE_SITES.get(name, []))
-    out = YoutubeDLCookieJar()
-    n = 0
-    for c in jar:
-        host = (c.domain or '').lstrip('.')
-        if not wanted or any(host == d or host.endswith('.' + d) for d in wanted):
-            out.set_cookie(c)
-            n += 1
-    if not n:
-        raise RuntimeError('No login cookies were found for those sites in ' + browser.title()
-                           + '. Make sure you are logged in to them in that browser.')
-    tmp = path + '.tmp'
-    out.save(tmp, ignore_discard=True, ignore_expires=True)
-    os.replace(tmp, path)
-    return n
 
 
 class DupeNamePP(PostProcessor):
@@ -4731,27 +4697,13 @@ class App(tk.Tk):
 
         self.playlist = tk.StringVar()
         self.cookies_browser = tk.StringVar()
-        self.cookies_file = tk.StringVar()
         self.rate_limit = tk.StringVar()
         ttk.Label(ext, text='Playlist links').grid(row=3, column=0, sticky='w', pady=(6, 0))
         ttk.Combobox(ext, textvariable=self.playlist, values=PLAYLIST_MODES, state='readonly', width=18).grid(
             row=3, column=1, sticky='w', pady=(6, 0))
-        # Sign-in (cookies): from a browser on this PC, or from a cookies file (e.g. on a USB stick)
-        cf = ttk.Frame(ext)
-        cf.grid(row=4, column=0, columnspan=2, sticky='ew', pady=2)
-        cf.columnconfigure(5, weight=1)
-        ttk.Label(cf, text='Sign in with').grid(row=0, column=0, sticky='w')
-        ttk.Combobox(cf, textvariable=self.cookies_browser, values=BROWSERS, state='readonly', width=12).grid(
-            row=0, column=1, sticky='w', padx=(6, 0))
-        ttk.Label(cf, text='(a browser on this PC)', style='Hint.TLabel').grid(row=0, column=2, sticky='w', padx=(4, 0))
-        ttk.Button(cf, text='Export my login…', command=self._export_cookies).grid(row=0, column=6, sticky='e')
-        ttk.Label(cf, text='or a cookies file').grid(row=1, column=0, sticky='w', pady=(3, 0))
-        self.ent_cookiefile = ttk.Entry(cf, textvariable=self.cookies_file)
-        self.ent_cookiefile.grid(row=1, column=1, columnspan=4, sticky='ew', padx=(6, 0), pady=(3, 0))
-        ttk.Button(cf, text='Browse…', command=self._browse_cookie_file).grid(row=1, column=5, padx=(4, 0),
-                                                                              pady=(3, 0))
-        ttk.Button(cf, text='Clear', width=6, command=lambda: self.cookies_file.set('')).grid(
-            row=1, column=6, padx=(4, 0), pady=(3, 0), sticky='e')
+        ttk.Label(ext, text='Cookies from browser').grid(row=4, column=0, sticky='w')
+        ttk.Combobox(ext, textvariable=self.cookies_browser, values=BROWSERS, state='readonly', width=18).grid(
+            row=4, column=1, sticky='w', pady=2)
         ttk.Label(ext, text='Speed limit (e.g. 2M)').grid(row=5, column=0, sticky='w')
         ttk.Entry(ext, textvariable=self.rate_limit, width=20).grid(row=5, column=1, sticky='w')
         self.parallel = tk.IntVar()
@@ -5198,80 +5150,6 @@ class App(tk.Tk):
                 self.tree.set(iid, col, '')
             self.tree.item(iid, tags=())
         self._start(jobs)
-
-    def _browse_cookie_file(self):
-        path = filedialog.askopenfilename(
-            parent=self, title='Choose a cookies file',
-            filetypes=[('Cookies files', '*.txt'), ('All files', '*.*')])
-        if path:
-            self.cookies_file.set(path)
-
-    def _export_cookies(self):
-        """Save the login for chosen sites, from a browser here, to a cookies file (e.g. on a USB stick)."""
-        dlg = tk.Toplevel(self)
-        dlg.title('Export my login')
-        dlg.configure(bg=self.palette['bg'])
-        dlg.transient(self)
-        dlg.resizable(False, False)
-        frm = ttk.Frame(dlg, padding=14)
-        frm.pack(fill='both', expand=True)
-        ttk.Label(frm, text='Save your login to a file you can carry on a USB stick.',
-                  font=('Segoe UI', 11, 'bold')).grid(row=0, column=0, columnspan=2, sticky='w')
-        ttk.Label(frm, style='Hint.TLabel', text='Do this on a computer you trust where you are already logged in.\n'
-                  'On the other PC, point "cookies file" at it. Delete the file when you are done.').grid(
-            row=1, column=0, columnspan=2, sticky='w', pady=(2, 10))
-        ttk.Label(frm, text='Login is in this browser').grid(row=2, column=0, sticky='w')
-        browser = tk.StringVar(value='firefox')
-        ttk.Combobox(frm, textvariable=browser, values=[b for b in BROWSERS if b != 'None'], state='readonly',
-                     width=16).grid(row=2, column=1, sticky='w', padx=(8, 0))
-        ttk.Label(frm, text='Sites to include').grid(row=3, column=0, sticky='nw', pady=(8, 0))
-        sites = ttk.Frame(frm)
-        sites.grid(row=3, column=1, sticky='w', padx=(8, 0), pady=(8, 0))
-        picks = {}
-        for name in COOKIE_SITES:
-            picks[name] = tk.BooleanVar(value=name in ('Twitch', 'Kick'))
-            ttk.Checkbutton(sites, text=name, variable=picks[name]).pack(anchor='w')
-        status = tk.StringVar()
-        ttk.Label(frm, textvariable=status, style='Hint.TLabel', wraplength=360).grid(
-            row=4, column=0, columnspan=2, sticky='w', pady=(8, 0))
-        btns = ttk.Frame(frm)
-        btns.grid(row=5, column=0, columnspan=2, sticky='e', pady=(12, 0))
-
-        def do_export():
-            chosen = [n for n, v in picks.items() if v.get()]
-            if not chosen:
-                status.set('Pick at least one site.')
-                return
-            default = 'grabbit-cookies.txt'
-            path = filedialog.asksaveasfilename(
-                parent=dlg, title='Save cookies file as', defaultextension='.txt', initialfile=default,
-                filetypes=[('Cookies files', '*.txt')])
-            if not path:
-                return
-            status.set('Reading your login…')
-            dlg.update_idletasks()
-            try:
-                n = export_cookies_to_file(browser.get(), chosen, path)
-            except Exception as e:
-                msg = str(e)
-                if 'could not find' in msg.lower() or 'not installed' in msg.lower():
-                    msg = f'{browser.get().title()} was not found on this computer, or it has no saved login.'
-                messagebox.showerror(APP_NAME, f'Could not export your login:\n\n{msg}', parent=dlg)
-                status.set('')
-                return
-            self.cookies_file.set(path)
-            messagebox.showinfo(
-                APP_NAME, f'Saved your login for {", ".join(chosen)} to:\n{path}\n\n'
-                f'({n} cookies.) Grabbit is now set to use this file.\n\n'
-                'Treat it like a password: anyone with this file can use your account until you log out of these '
-                'sites (or change your password) on your trusted device. Delete it when you are finished.',
-                parent=dlg)
-            dlg.destroy()
-
-        ttk.Button(btns, text='Cancel', command=dlg.destroy).pack(side='right', padx=(6, 0))
-        ttk.Button(btns, text='Export…', style='Accent.TButton', command=do_export).pack(side='right')
-        self._set_titlebar(dlg)
-        dlg.grab_set()
 
     def _forget_history(self):
         try:

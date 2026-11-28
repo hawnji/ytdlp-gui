@@ -12,7 +12,6 @@ A desktop downloader for Windows built on [yt-dlp](https://github.com/yt-dlp/yt-
 - Pick which songs or videos to get from a playlist, album or channel
 - A library of everything you've downloaded, and unfinished downloads come back after a restart
 - Convert files on your computer (pull the audio out of a video, change formats)
-- Sign in with a cookies file (e.g. on a USB stick) for subscriber-only videos, without logging in on that PC
 - Clipboard watching, drag and drop, dark mode, tray notifications, automatic updates
 
 ## Get it
