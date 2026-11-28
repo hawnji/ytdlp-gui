@@ -59,7 +59,7 @@ except ImportError:
 import re
 from yt_dlp.extractor.common import InfoExtractor
 from yt_dlp.utils import (ExtractorError, float_or_none, int_or_none, make_archive_id, parse_count,
-                          parse_duration, parse_iso8601, traverse_obj, url_or_none)
+                          parse_duration, parse_iso8601, str_or_none, traverse_obj, url_or_none)
 
 
 _SUNO_CLERK = ('https://auth.suno.com', 'https://clerk.suno.com')  # Suno's login service (Clerk)
@@ -764,8 +764,111 @@ except Exception:  # a future yt-dlp may move TwitchVodIE; then skip the recover
     _TWITCH_EXTRACTORS = ()
 
 
+# ----- Subscriber-only Kick VODs -----
+# Like Twitch, Kick only gates the API response (it withholds the VOD's m3u8 URL from non-subscribers). The
+# video itself sits on a public CDN (AWS IVS), and its storage path leaks through the VOD's public thumbnail
+# URL (session + segment ids) plus the stream's start time. So for a VOD the normal way can't reach, Grabbit
+# rebuilds that CDN URL. (Same approach as the open-source kickvod-extractor tool.)
+KICK_CDN = 'https://stream.kick.com'
+KICK_AWS_ID = '196233775518'
+KICK_PREFIXES = ('', '3c81249a5ce0', '0f3cb0ebce7')   # path prefixes Kick sometimes puts before the IVS path
+KICK_HEADERS = {'Referer': 'https://kick.com/', 'Origin': 'https://kick.com'}
+
+
+def _kick_thumb_ids(thumb):
+    m = re.search(r'video_thumbnails/([^/]+)/([^/]+)/', thumb or '')
+    return (m.group(1), m.group(2)) if m else (None, None)
+
+
+def _kick_first_url(srcset):
+    return srcset.split(',')[0].strip().split(' ')[0] if srcset else ''
+
+
+def _kick_date_paths(ts):
+    """Candidate '/yyyy/m/d/h/min' folder paths for the IVS URL (unpadded first, as the reference tool uses,
+    then zero-padded), from the stream start time in UTC."""
+    import datetime
+    dt = datetime.datetime.fromtimestamp(ts, datetime.timezone.utc)
+    p = (dt.year, dt.month, dt.day, dt.hour, dt.minute)
+    out = ['/'.join(str(x) for x in p), '/'.join([str(p[0])] + ['%02d' % x for x in p[1:]])]
+    seen = []
+    for f in out:
+        if f not in seen:
+            seen.append(f)
+            yield f
+
+
+try:
+    from yt_dlp.extractor.kick import KickVODIE
+
+    class KickVODRecoverIE(KickVODIE):
+        """Download a subscriber-only Kick VOD by rebuilding its public CDN (AWS IVS) URL. Falls back to
+        yt-dlp's own Kick extractor whenever that works."""
+        IE_NAME = 'kick:vod:recover'
+        _VALID_URL = KickVODIE._VALID_URL
+
+        @staticmethod
+        def _has_video(info):
+            fmts = info.get('formats') or ([info] if info.get('url') else [])
+            return any((f.get('vcodec') or 'none') != 'none' for f in fmts)
+
+        def _real_extract(self, url):
+            video_id = self._match_id(url)
+            try:
+                info = super()._real_extract(url)
+                if self._has_video(info):
+                    return info
+            except ExtractorError as e:
+                low = str(e).lower()
+                if 'subscri' not in low and 'login' not in low and 'log in' not in low:
+                    raise
+            self.to_screen('Kick did not serve the video normally — rebuilding it from the public CDN')
+
+            playback = self._call_api(
+                f'v1/stream/{video_id}/playback', video_id, headers={'Content-Type': 'application/json'},
+                data=json.dumps({'video_player': {'player': {}}, 'video_session': {},
+                                 'user_session': {'non_personalised_ads': True}}).encode(),
+                expected_status=404)
+            creator_id = traverse_obj(playback, ('video_session', 'creator_id', {str_or_none}))
+            if not creator_id:
+                raise ExtractorError('Could not rebuild this Kick VOD (Kick gave no channel id)', expected=True)
+            videos = self._call_api(f'v1/channels/{creator_id}/videos', creator_id)
+            vdata = traverse_obj(videos, ('data', lambda _, v: str(v.get('id')) == video_id, {dict}, any)) or {}
+            thumb = (_kick_first_url(traverse_obj(vdata, ('thumbnail', 'srcSet')))
+                     or traverse_obj(vdata, ('thumbnail', 'src')) or traverse_obj(vdata, ('thumbnail', 'url')) or '')
+            session, segment = _kick_thumb_ids(thumb)
+            ts = (traverse_obj(vdata, ('start_time', {parse_iso8601}))
+                  or traverse_obj(vdata, ('created_at', {parse_iso8601})))
+            if not (session and segment and ts):
+                raise ExtractorError('Could not rebuild this Kick VOD from public data (it may be deleted, or Kick '
+                                     'changed how it stores VODs)', expected=True)
+            master = None
+            for datepath in _kick_date_paths(ts):
+                ivs = f'ivs/v1/{KICK_AWS_ID}/{session}/{datepath}/{segment}/media/hls/master.m3u8'
+                for prefix in KICK_PREFIXES:
+                    cand = f'{KICK_CDN}/{prefix + "/" if prefix else ""}{ivs}'
+                    doc = self._download_webpage(cand, video_id, note=False, errnote=False, headers=KICK_HEADERS,
+                                                 fatal=False, expected_status=lambda _: True)
+                    if doc and '#EXTM3U' in doc:
+                        master = cand
+                        break
+                if master:
+                    break
+            if not master:
+                raise ExtractorError('Found the Kick VOD but could not reach its video on the CDN (Kick may have '
+                                     'changed how it stores VODs)', expected=True)
+            formats = self._extract_m3u8_formats(master, video_id, 'mp4', headers=KICK_HEADERS)
+            for f in formats:
+                f.setdefault('http_headers', {}).update(KICK_HEADERS)
+            return {'id': video_id, 'formats': formats, **self._extract_vod_metadata(vdata)}
+
+    _KICK_EXTRACTORS = (KickVODRecoverIE,)
+except Exception:  # a future yt-dlp may move KickVODIE; then skip the Kick recover feature
+    _KICK_EXTRACTORS = ()
+
+
 EXTRA_EXTRACTORS = (SunoIE, SunoPlaylistIE, SunoProfileIE, SunoLibraryIE, *_TWITCH_EXTRACTORS,
-                    *_YTM_EXTRACTORS)
+                    *_KICK_EXTRACTORS, *_YTM_EXTRACTORS)
 
 
 def make_ydl(opts):
