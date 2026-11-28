@@ -1158,12 +1158,14 @@ PALETTES = {
         'bg': '#262624', 'surface': '#30302e', 'hover': '#3a3a37', 'field': '#1f1e1d',
         'border': '#3e3e38', 'fg': '#ece9e0', 'muted': '#a3a198', 'disabled': '#6b6a64',
         'accent': '#d97757', 'accent_hover': '#c6613f', 'on_accent': '#1f1e1d',
+        'accent_text': '#d97757',  # accent used as text colour (4.9:1 on bg)
         'select': '#57392c', 'ok': '#7fbf7f', 'err': '#ff8a7a', 'warn': '#e3b341',
     },
     'light': {
         'bg': '#f5f4ee', 'surface': '#ffffff', 'hover': '#ebe9e1', 'field': '#ffffff',
         'border': '#d6d3c7', 'fg': '#1f1e1d', 'muted': '#6b6a64', 'disabled': '#a3a198',
         'accent': '#d97757', 'accent_hover': '#c6613f', 'on_accent': '#ffffff',
+        'accent_text': '#a8481f',  # darker terracotta: 5.3:1 on bg, 5.8:1 on white (WCAG AA)
         'select': '#f3d9cd', 'ok': '#1a7f37', 'err': '#cf222e', 'warn': '#9a6700',
     },
 }
@@ -3182,7 +3184,7 @@ class ArgPicker(tk.Toplevel):
         self.tree.configure(yscrollcommand=sb.set)
         self.tree.pack(side='left', fill='both', expand=True)
         sb.pack(side='right', fill='y')
-        self.tree.tag_configure('group', foreground=pal['accent'])
+        self.tree.tag_configure('group', foreground=pal['accent_text'])
         self.tree.tag_configure('on', foreground=pal['fg'])
         self.tree.bind('<<TreeviewSelect>>', self._on_select)
         self.tree.bind('<Button-1>', self._on_click)
@@ -4832,7 +4834,7 @@ class App(tk.Tk):
         st.configure('TFrame', background=p['bg'])
         st.configure('TLabel', background=p['bg'], foreground=p['fg'])
         st.configure('Head.TLabel', background=p['bg'], foreground=p['fg'])
-        st.configure('Active.TLabel', background=p['bg'], foreground=p['accent'])
+        st.configure('Active.TLabel', background=p['bg'], foreground=p['accent_text'])
         st.configure('Bad.TLabel', background=p['bg'], foreground=p['err'])
         st.configure('Hint.TLabel', background=p['bg'], foreground=p['muted'])
         st.configure('TLabelframe', background=p['bg'], bordercolor=p['border'])
@@ -4903,6 +4905,8 @@ class App(tk.Tk):
         self.tree.tag_configure('done', foreground=p['ok'])
         self.tree.tag_configure('skip', foreground=p['muted'])
         self.tree.tag_configure('err', foreground=p['err'])
+        if getattr(self, '_banner_info', None) and self.banner.winfo_manager():
+            self._show_update_banner(self._banner_info)  # plain Tk widgets, so rebuild them in the new colours
         self._set_titlebar(self)
 
     def _relayout(self):
@@ -5948,6 +5952,7 @@ class App(tk.Tk):
                                 parent=self)
 
     def _show_update_banner(self, info):
+        self._banner_info = info
         p = self.palette
         b = self.banner
         for w in b.winfo_children():
@@ -5958,7 +5963,7 @@ class App(tk.Tk):
             text += f"  (yt-dlp {YTDLP_VERSION} → {info['ytdlp']})"
         tk.Label(b, text=text, bg=p['accent'], fg=p['on_accent'],
                  font=('Segoe UI', 10, 'bold')).pack(side='left', padx=10, pady=6)
-        mk = dict(bg=p['on_accent'], fg=p['accent'], activebackground=p['bg'], activeforeground=p['fg'],
+        mk = dict(bg=p['on_accent'], fg=p['accent_text'], activebackground=p['bg'], activeforeground=p['fg'],
                   relief='flat', borderwidth=0, padx=10, pady=2, font=('Segoe UI', 9, 'bold'), cursor='hand2')
         tk.Button(b, text='Later', command=b.pack_forget, **mk).pack(side='right', padx=(4, 8))
         if info.get('page'):
