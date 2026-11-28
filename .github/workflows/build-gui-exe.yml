@@ -129,3 +129,7 @@ jobs:
           $n = [int]"${{ github.run_number }}"
           $tag = 'build-{0:D4}' -f $n
           gh release create $tag "Grabbit-windows.zip" "yt-dlp-GUI-windows.zip" --target "${{ github.sha }}" --title "Grabbit (build $n)" --notes-file notes.md --latest
+          # Force the "latest" marker onto this release — GitHub sometimes leaves it on the previous one,
+          # which hides the new build from Grabbit's in-app updater.
+          $rid = gh api "repos/${{ github.repository }}/releases/tags/$tag" --jq .id
+          gh api -X PATCH "repos/${{ github.repository }}/releases/$rid" -f make_latest=true | Out-Null

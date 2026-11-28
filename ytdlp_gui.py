@@ -903,14 +903,10 @@ def _https_context():
         return ssl.create_default_context()
 
 
-def fetch_latest_release(timeout=15):
-    """Latest GitHub release of the app: {'build', 'ytdlp', 'url', 'page', 'size'} or None."""
-    import urllib.request
-    req = urllib.request.Request(
-        f'https://api.github.com/repos/{UPDATE_REPO}/releases/latest',
-        headers={'Accept': 'application/vnd.github+json', 'User-Agent': APP_NAME})
-    with urllib.request.urlopen(req, timeout=timeout, context=_https_context()) as r:
-        rel = json.load(r)
+def _release_info(rel):
+    """Turn one GitHub release into the updater's dict, or None if it isn't a usable Grabbit build."""
+    if rel.get('draft') or rel.get('prerelease'):
+        return None
     m = re.fullmatch(r'build-(\d+)', rel.get('tag_name') or '')
     assets = {a.get('name'): a for a in rel.get('assets') or []}
     asset = next((assets[n] for n in UPDATE_ASSETS if n in assets), None)
@@ -920,6 +916,24 @@ def fetch_latest_release(timeout=15):
     return {'build': int(m.group(1)), 'ytdlp': ver.group(1) if ver else None,
             'url': asset['browser_download_url'], 'size': asset.get('size') or 0, 'name': asset['name'],
             'page': rel.get('html_url')}
+
+
+def fetch_latest_release(timeout=15):
+    """The newest Grabbit build on GitHub: {'build', 'ytdlp', 'url', 'page', 'size'} or None.
+    Picks the highest build number from the releases list rather than trusting GitHub's "latest" marker,
+    which can lag behind the newest release."""
+    import urllib.request
+    req = urllib.request.Request(
+        f'https://api.github.com/repos/{UPDATE_REPO}/releases?per_page=30',
+        headers={'Accept': 'application/vnd.github+json', 'User-Agent': APP_NAME})
+    with urllib.request.urlopen(req, timeout=timeout, context=_https_context()) as r:
+        rels = json.load(r)
+    best = None
+    for rel in rels if isinstance(rels, list) else []:
+        info = _release_info(rel)
+        if info and (best is None or info['build'] > best['build']):
+            best = info
+    return best
 
 
 def download_update(info, workdir, progress=None, cancel=None):
