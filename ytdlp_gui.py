@@ -698,29 +698,43 @@ try:
         IE_NAME = 'twitch:vod:recover'
         _VALID_URL = TwitchVodIE._VALID_URL
 
+        @staticmethod
+        def _has_video(info):
+            fmts = info.get('formats') or ([info] if info.get('url') else [])
+            return any((f.get('vcodec') or 'none') != 'none' for f in fmts)
+
         def _real_extract(self, url):
             video_id = self._match_id(url)
             builtin = self._downloader.get_info_extractor(TwitchVodIE.ie_key())
+            normal = None
             try:
-                info = builtin.extract(url)
-                if info:
-                    return info
+                normal = builtin.extract(url)
             except ExtractorError as e:
                 if 'subscriber-only' not in str(e).lower() and 'login' not in str(e).lower():
                     raise
-                self.to_screen('Twitch would not serve this VOD normally — rebuilding it from the public CDN')
+            if normal and self._has_video(normal):
+                return normal
+            # No video the normal way: either Twitch blocked it, or (for some restricted VODs) it quietly served
+            # only the audio-only track. Rebuild the real video from the public CDN.
+            self.to_screen('Twitch did not serve the video normally — rebuilding it from the public CDN')
+
+            def give_up(msg):
+                if normal:  # at least hand back the audio-only stream Twitch did give us
+                    self.report_warning(msg + ' — falling back to the audio-only stream Twitch served')
+                    return normal
+                raise ExtractorError(msg, expected=True)
 
             meta = _twitch_vod_meta(self, video_id)
             previews = meta and meta.get('seekPreviewsURL')
             if not previews:
-                raise ExtractorError('Could not rebuild this VOD — Twitch gave no preview URL (it may be deleted, '
-                                     'or too old to recover)', expected=True)
+                return give_up('Could not rebuild this VOD — Twitch gave no preview URL (it may be deleted, '
+                               'or too old to recover)')
             parsed = urllib.parse.urlparse(previews)
             parts = parsed.path.split('/')
             try:
                 special_id = parts[next(i for i, x in enumerate(parts) if 'storyboards' in x) - 1]
             except StopIteration:
-                raise ExtractorError('Could not rebuild this VOD (unexpected preview URL from Twitch)', expected=True)
+                return give_up('Could not rebuild this VOD (unexpected preview URL from Twitch)')
 
             formats = []
             for folder, w, h, fps in _TWITCH_QUALITIES:
@@ -732,8 +746,8 @@ try:
                         fmt['quality'] = 10
                     formats.append(fmt)
             if not formats:
-                raise ExtractorError('Found the VOD on Twitch but none of its video files were reachable on the CDN '
-                                     '(Twitch may have changed how it stores them)', expected=True)
+                return give_up('Found the VOD on Twitch but none of its video files were reachable on the CDN '
+                               '(Twitch may have changed how it stores them)')
             return {
                 'id': video_id,
                 'title': meta.get('title') or f'Twitch VOD {video_id}',
@@ -765,6 +779,50 @@ def make_ydl(opts):
     ydl.add_post_processor(RelayClipsPP(ydl), when='before_dl')
     ydl.add_post_processor(DupeNamePP(ydl), when='video')
     return ydl
+
+
+def _distribute_widths(specs, avail):
+    """Column widths that fill `avail` px. specs: list of (col, ideal, minwidth, stretch).
+    When there's room, slack goes to the stretch columns; when it's tight, columns shrink toward their
+    minimums in proportion to the room each has to give."""
+    widths = {c: ideal for c, ideal, _m, _st in specs}
+    ideal_total = sum(ideal for _c, ideal, _m, _st in specs)
+    if ideal_total <= 0:
+        return widths
+    if avail >= ideal_total:
+        stretch = [c for c, _i, _m, st in specs if st] or [specs[0][0]]
+        slack = avail - ideal_total
+        per = slack // len(stretch)
+        for i, c in enumerate(stretch):
+            widths[c] += per + (slack - per * len(stretch) if i == 0 else 0)
+    else:
+        deficit = ideal_total - avail
+        room = {c: max(0, ideal - m) for c, ideal, m, _st in specs}
+        total_room = sum(room.values())
+        if total_room > 0:
+            removed = 0
+            for k, (c, ideal, _m, _st) in enumerate(specs):
+                cut = deficit - removed if k == len(specs) - 1 else int(deficit * room[c] / total_room)
+                cut = min(cut, room[c])
+                widths[c] = ideal - cut
+                removed += cut
+    return widths
+
+
+def fit_tree_columns(tree, specs, padding=4):
+    """Resize a Treeview's columns to fit its current width (bound to the tree's <Configure>)."""
+    try:
+        avail = int(tree.winfo_width()) - padding
+    except (tk.TclError, TypeError, ValueError):
+        return
+    if avail < 60 or avail == getattr(tree, '_last_fit_w', None):
+        return
+    tree._last_fit_w = avail
+    for c, w in _distribute_widths(specs, avail).items():
+        try:
+            tree.column(c, width=max(1, int(w)))
+        except tk.TclError:
+            pass
 
 
 _URL_RE = re.compile(r'https?://[^\s<>"\'{}|\\^`\[\]]+', re.I)
@@ -3439,10 +3497,22 @@ class SearchWindow(tk.Toplevel):
         self.tree.bind('<Button-1>', self._click)
         self.tree.bind('<Shift-Button-1>', lambda e: self._click(e, shift=True))
         self.tree.bind('<Button-3>', self._menu)
+        self.tree.bind('<Configure>', lambda e: self._fit_columns(), add='+')
         self._set_columns('')
 
     LABELS = {'title': 'Title', 'channel': 'Channel', 'album': 'Album', 'added': 'Added', 'length': 'Length',
               'views': 'Views'}
+
+    def _fit_columns(self):
+        try:
+            shown = self.tree['displaycolumns']
+        except Exception:
+            return
+        specs = [('#0', 136, 136, False), ('pick', 36, 36, False), ('title', 360, 140, True),
+                 ('channel', 150, 90, False)]
+        specs += [('album', 150, 90, False)] if 'album' in shown else [('added', 90, 70, False)]
+        specs += [('length', 70, 60, False), ('views', 70, 60, False)]
+        fit_tree_columns(self.tree, specs)
 
     def _set_columns(self, site):
         """YouTube Music: Artist / Album / Plays (it has no upload dates). Everything else: Channel / Added / Views."""
@@ -3455,6 +3525,8 @@ class SearchWindow(tk.Toplevel):
         for c, label in self._labels.items():
             arrow = (' ▼' if self._sort[1] else ' ▲') if c == self._sort[0] else ''
             self.tree.heading(c, text=label + arrow)
+        self.tree._last_fit_w = None
+        self._fit_columns()
 
     def search(self, more=False):
         q = self.query.get().strip()
@@ -3911,6 +3983,9 @@ class LibraryWindow(tk.Toplevel):
             self.tree.heading(c, text=label, command=lambda c=c: self._sort_by(c))
             self.tree.column(c, width=w, anchor=a, stretch=(c == 'title'))
         self.tree.tag_configure('missing', foreground=p['muted'])
+        lib_specs = [('when', 130, 110, False), ('title', 420, 160, True), ('site', 110, 80, False),
+                     ('type', 70, 60, False), ('size', 80, 70, False)]
+        self.tree.bind('<Configure>', lambda e: fit_tree_columns(self.tree, lib_specs), add='+')
         sb = ttk.Scrollbar(mid, orient='vertical', command=self.tree.yview)
         self.tree.configure(yscrollcommand=sb.set)
         self.tree.pack(side='left', fill='both', expand=True)
@@ -4198,6 +4273,8 @@ class ConvertWindow(tk.Toplevel):
         for c, label, w, a in (('file', 'File', 520, 'w'), ('size', 'Size', 80, 'e'), ('status', 'Status', 200, 'w')):
             self.tree.heading(c, text=label)
             self.tree.column(c, width=w, anchor=a, stretch=(c == 'file'))
+        conv_specs = [('file', 520, 160, True), ('size', 80, 70, False), ('status', 200, 120, True)]
+        self.tree.bind('<Configure>', lambda e: fit_tree_columns(self.tree, conv_specs), add='+')
         self.tree.tag_configure('done', foreground='#1a7f37')
         self.tree.tag_configure('err', foreground='#cf222e')
         sb = ttk.Scrollbar(mid, orient='vertical', command=self.tree.yview)
@@ -4966,6 +5043,9 @@ class App(tk.Tk):
         self.tree.configure(yscrollcommand=vs.set, xscrollcommand=hs.set)
         hs.pack(side='bottom', fill='x')
         self.tree.pack(side='left', fill='both', expand=True)
+        self._list_specs = [('title', 420, 120, True), ('progress', 80, 60, False), ('size', 90, 60, False),
+                            ('speed', 100, 70, False), ('eta', 60, 50, False), ('status', 150, 80, True)]
+        self.tree.bind('<Configure>', lambda e: fit_tree_columns(self.tree, self._list_specs), add='+')
         vs.pack(side='right', fill='y')
         self.tree.tag_configure('done', foreground='#1a7f37')
         self.tree.tag_configure('err', foreground='#cf222e')
