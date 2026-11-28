@@ -58,8 +58,8 @@ except ImportError:
 
 import re
 from yt_dlp.extractor.common import InfoExtractor
-from yt_dlp.utils import (ExtractorError, float_or_none, make_archive_id, parse_count, parse_duration,
-                          parse_iso8601, traverse_obj, url_or_none)
+from yt_dlp.utils import (ExtractorError, float_or_none, int_or_none, make_archive_id, parse_count,
+                          parse_duration, parse_iso8601, traverse_obj, url_or_none)
 
 
 _SUNO_CLERK = ('https://auth.suno.com', 'https://clerk.suno.com')  # Suno's login service (Clerk)
@@ -616,7 +616,142 @@ except Exception:  # a future yt-dlp may move these internals; then simply do wi
     _YTM_EXTRACTORS = ()
 
 
-EXTRA_EXTRACTORS = (SunoIE, SunoPlaylistIE, SunoProfileIE, SunoLibraryIE, *_YTM_EXTRACTORS)
+# ----- Subscriber-only / otherwise access-restricted Twitch VODs -----
+# Twitch only gates the manifest request, not the stored files. The video playlist and segments live on a
+# public CDN at a path embedded in the VOD's seek-preview (storyboard) URL, which Twitch hands out freely.
+# So for a VOD the normal way can't reach, Grabbit rebuilds that CDN playlist and downloads straight from it.
+# (Same approach as the open-source TwitchNoSub project.)
+_TWITCH_GQL = 'https://gql.twitch.tv/gql'
+_TWITCH_CLIENT_ID = 'kimne78kx3ncx6brgo4mv6wki5h1ko'  # Twitch's own public web client id
+_TWITCH_QUALITIES = (  # (folder, width, height, fps); 'chunked' is the original source
+    ('chunked', 1920, 1080, 60), ('1080p60', 1920, 1080, 60), ('720p60', 1280, 720, 60),
+    ('480p30', 854, 480, 30), ('360p30', 640, 360, 30), ('160p30', 284, 160, 30))
+
+
+def _twitch_vod_meta(ie, video_id):
+    body = json.dumps({'query': 'query { video(id: "%s") { title, lengthSeconds, broadcastType, '
+                       'createdAt, seekPreviewsURL, owner { login, displayName } } }' % video_id}).encode()
+    data = ie._download_json(_TWITCH_GQL, video_id, 'Looking up the VOD on Twitch', data=body,
+                             headers={'Client-Id': _TWITCH_CLIENT_ID, 'Content-Type': 'application/json'},
+                             fatal=False)
+    return traverse_obj(data, ('data', 'video', {dict}))
+
+
+def _twitch_playlist_url(domain, special_id, folder, meta, video_id):
+    kind = (meta.get('broadcastType') or '').lower()
+    if kind == 'highlight':
+        return f'https://{domain}/{special_id}/{folder}/highlight-{video_id}.m3u8'
+    if kind == 'upload':  # only old uploads are reachable this way; put the login in the path
+        login = traverse_obj(meta, ('owner', 'login')) or ''
+        return f'https://{domain}/{login}/{video_id}/{special_id}/{folder}/index-dvr.m3u8'
+    return f'https://{domain}/{special_id}/{folder}/index-dvr.m3u8'
+
+
+def _twitch_recover_format(ie, url, folder, w, h, fps, video_id):
+    """If this quality exists on the CDN, a yt-dlp format for it (fragments made absolute, muted segments
+    fixed up). None if it isn't there."""
+    doc = ie._download_webpage(url, video_id, f'Checking the {folder} copy', fatal=False)
+    if not doc or '#EXTM3U' not in doc:
+        return None
+    base = url.rsplit('/', 1)[0] + '/'
+
+    def fix(name):  # copyright-muted VODs list "-unmuted" segments but only "-muted" exist on the CDN
+        return urllib.parse.urljoin(base, name.strip().replace('-unmuted', '-muted'))
+
+    fragments, duration, init, is_mp4 = [], 0.0, None, False
+    pending = None
+    for line in doc.splitlines():
+        line = line.strip()
+        if line.startswith('#EXT-X-MAP:'):
+            m = re.search(r'URI="([^"]+)"', line)
+            if m:
+                init = fix(m.group(1))
+        elif line.startswith('#EXTINF:'):
+            pending = float_or_none(line[len('#EXTINF:'):].split(',')[0]) or 0.0
+        elif line and not line.startswith('#'):
+            is_mp4 = is_mp4 or line.split('?')[0].endswith('.mp4')
+            fragments.append({'url': fix(line), 'duration': pending or 0.0})
+            duration += pending or 0.0
+            pending = None
+    if not fragments:
+        return None
+    if init:
+        fragments.insert(0, {'url': init})
+    vcodec = 'avc1.4D001E'
+    if is_mp4:  # mp4 segments are usually HEVC, sometimes H.264 — peek at the init to tell
+        head = ie._download_webpage(init or urllib.parse.urljoin(base, 'init-0.mp4'), video_id,
+                                    'Checking the video codec', fatal=False) or ''
+        vcodec = 'hev1.1.6.L93.B0' if 'hev1' in head else 'avc1.4D001E'
+    return {
+        'format_id': folder, 'url': url, 'protocol': 'http_dash_segments', 'fragments': fragments,
+        'ext': 'mp4', 'vcodec': vcodec, 'acodec': 'mp4a.40.2', 'width': w, 'height': h, 'fps': fps,
+        'duration': duration or None,
+    }
+
+
+try:
+    from yt_dlp.extractor.twitch import TwitchVodIE
+
+    class TwitchVodRecoverIE(InfoExtractor):
+        """Download a Twitch VOD the normal way can't reach (subscriber-only, sub-and-follower, etc.) by rebuilding
+        its public CDN playlist. Falls back to yt-dlp's own Twitch extractor whenever that works."""
+        IE_NAME = 'twitch:vod:recover'
+        _VALID_URL = TwitchVodIE._VALID_URL
+
+        def _real_extract(self, url):
+            video_id = self._match_id(url)
+            builtin = self._downloader.get_info_extractor(TwitchVodIE.ie_key())
+            try:
+                info = builtin.extract(url)
+                if info:
+                    return info
+            except ExtractorError as e:
+                if 'subscriber-only' not in str(e).lower() and 'login' not in str(e).lower():
+                    raise
+                self.to_screen('Twitch would not serve this VOD normally — rebuilding it from the public CDN')
+
+            meta = _twitch_vod_meta(self, video_id)
+            previews = meta and meta.get('seekPreviewsURL')
+            if not previews:
+                raise ExtractorError('Could not rebuild this VOD — Twitch gave no preview URL (it may be deleted, '
+                                     'or too old to recover)', expected=True)
+            parsed = urllib.parse.urlparse(previews)
+            parts = parsed.path.split('/')
+            try:
+                special_id = parts[next(i for i, x in enumerate(parts) if 'storyboards' in x) - 1]
+            except StopIteration:
+                raise ExtractorError('Could not rebuild this VOD (unexpected preview URL from Twitch)', expected=True)
+
+            formats = []
+            for folder, w, h, fps in _TWITCH_QUALITIES:
+                purl = _twitch_playlist_url(parsed.netloc, special_id, folder, meta, video_id)
+                fmt = _twitch_recover_format(self, purl, folder, w, h, fps, video_id)
+                if fmt:
+                    if folder == 'chunked':
+                        fmt['format_note'] = 'Source'
+                        fmt['quality'] = 10
+                    formats.append(fmt)
+            if not formats:
+                raise ExtractorError('Found the VOD on Twitch but none of its video files were reachable on the CDN '
+                                     '(Twitch may have changed how it stores them)', expected=True)
+            return {
+                'id': video_id,
+                'title': meta.get('title') or f'Twitch VOD {video_id}',
+                'uploader': traverse_obj(meta, ('owner', 'displayName')) or traverse_obj(meta, ('owner', 'login')),
+                'uploader_id': traverse_obj(meta, ('owner', 'login')),
+                'timestamp': parse_iso8601(meta.get('createdAt')),
+                'duration': int_or_none(meta.get('lengthSeconds')),
+                'formats': formats,
+            }
+
+
+    _TWITCH_EXTRACTORS = (TwitchVodRecoverIE,)
+except Exception:  # a future yt-dlp may move TwitchVodIE; then skip the recover feature
+    _TWITCH_EXTRACTORS = ()
+
+
+EXTRA_EXTRACTORS = (SunoIE, SunoPlaylistIE, SunoProfileIE, SunoLibraryIE, *_TWITCH_EXTRACTORS,
+                    *_YTM_EXTRACTORS)
 
 
 def make_ydl(opts):
