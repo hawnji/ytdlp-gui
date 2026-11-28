@@ -1164,9 +1164,10 @@ PALETTES = {
     'light': {
         'bg': '#f5f4ee', 'surface': '#ffffff', 'hover': '#ebe9e1', 'field': '#ffffff',
         'border': '#d6d3c7', 'fg': '#1f1e1d', 'muted': '#6b6a64', 'disabled': '#a3a198',
-        'accent': '#d97757', 'accent_hover': '#c6613f', 'on_accent': '#ffffff',
-        'accent_text': '#a8481f',  # darker terracotta: 5.3:1 on bg, 5.8:1 on white (WCAG AA)
-        'select': '#f3d9cd', 'ok': '#1a7f37', 'err': '#cf222e', 'warn': '#9a6700',
+        # Blue accent in light mode: orange reads poorly on the pale background
+        'accent': '#0a66c2', 'accent_hover': '#0550ae', 'on_accent': '#ffffff',  # white on accent 5.7:1
+        'accent_text': '#0a66c2',  # 5.2:1 on bg, 5.7:1 on white (WCAG AA)
+        'select': '#cfe2fb', 'ok': '#1a7f37', 'err': '#cf222e', 'warn': '#9a6700',
     },
 }
 
