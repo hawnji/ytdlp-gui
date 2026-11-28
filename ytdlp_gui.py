@@ -4657,6 +4657,90 @@ def play_done_sound():
             pass
 
 
+class SettingsDialog(tk.Toplevel):
+    """Grouped download options, opened from the Settings button. Reads and writes the app's option
+    variables directly, so changes take effect immediately; closing saves them."""
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.app = app
+        p = app.palette
+        self.title(f'{APP_NAME} settings')
+        self.configure(bg=p['bg'])
+        self.resizable(False, False)
+        self.transient(app)
+        frm = ttk.Frame(self, padding=16)
+        frm.pack(fill='both', expand=True)
+
+        def section(title, first=False):
+            ttk.Label(frm, text=title, font=('Segoe UI', 11, 'bold')).pack(anchor='w', pady=(0 if first else 12, 4))
+            f = ttk.Frame(frm)
+            f.pack(fill='x', padx=(2, 0))
+            return f
+
+        f = section('Files', first=True)
+        r = ttk.Frame(f)
+        r.pack(fill='x')
+        ttk.Checkbutton(r, text='Embed thumbnail', variable=app.embed_thumb).pack(side='left')
+        ttk.Checkbutton(r, text='Embed metadata', variable=app.metadata).pack(side='left', padx=(16, 0))
+        r = ttk.Frame(f)
+        r.pack(fill='x')
+        self.chk_chapters = ttk.Checkbutton(r, text='Embed chapters (video)', variable=app.chapters)
+        self.chk_chapters.pack(side='left')
+        ttk.Checkbutton(r, text='Remove sponsors (SponsorBlock)', variable=app.sponsorblock).pack(
+            side='left', padx=(16, 0))
+        ttk.Checkbutton(f, text='Skip files that already exist', variable=app.skip_existing).pack(anchor='w')
+
+        f = section('Downloading')
+        r = ttk.Frame(f)
+        r.pack(fill='x', pady=(0, 2))
+        ttk.Label(r, text='At once').pack(side='left')
+        ttk.Spinbox(r, from_=1, to=10, textvariable=app.parallel, width=5, state='readonly', wrap=False).pack(
+            side='left', padx=(8, 18))
+        ttk.Label(r, text='Speed limit (e.g. 2M)').pack(side='left')
+        ttk.Entry(r, textvariable=app.rate_limit, width=10).pack(side='left', padx=(8, 0))
+        ttk.Checkbutton(f, text='Delete unfinished files when I cancel', variable=app.clean_on_cancel).pack(anchor='w')
+        ttk.Checkbutton(f, text='Go easy on YouTube (pauses, max 2 at once — avoids the "not a bot" block)',
+                        variable=app.go_easy_youtube).pack(anchor='w')
+        r = ttk.Frame(f)
+        r.pack(fill='x')
+        ttk.Checkbutton(r, text='Only download new items (remember what I already have)',
+                        variable=app.only_new).pack(side='left')
+        ttk.Button(r, text='Forget…', width=8, command=app._forget_history).pack(side='left', padx=(6, 0))
+
+        f = section('Playlists & sites')
+        ttk.Checkbutton(f, text='Let me pick which items to get when I add a playlist, album or channel',
+                        variable=app.pick_playlist_items).pack(anchor='w')
+        r = ttk.Frame(f)
+        r.pack(fill='x', pady=(2, 0))
+        ttk.Label(r, text='Playlist links').pack(side='left')
+        ttk.Combobox(r, textvariable=app.playlist, values=PLAYLIST_MODES, state='readonly', width=16).pack(
+            side='left', padx=(8, 18))
+        ttk.Label(r, text='Cookies from browser').pack(side='left')
+        ttk.Combobox(r, textvariable=app.cookies_browser, values=BROWSERS, state='readonly', width=14).pack(
+            side='left', padx=(8, 0))
+
+        f = section('Notifications')
+        r = ttk.Frame(f)
+        r.pack(fill='x')
+        ttk.Checkbutton(r, text='Notify me when done', variable=app.notify_done).pack(side='left')
+        ttk.Checkbutton(r, text='with a sound', variable=app.notify_sound).pack(side='left', padx=(12, 0))
+        ttk.Checkbutton(r, text='Minimize to the tray', variable=app.tray_on_minimize).pack(side='left', padx=(12, 0))
+
+        ttk.Button(frm, text='Done', style='Accent.TButton', command=self._close).pack(anchor='e', pady=(16, 0))
+        if app.mode.get() != 'video':
+            self.chk_chapters.configure(state='disabled')
+        app._set_titlebar(self)
+        self.protocol('WM_DELETE_WINDOW', self._close)
+        self.update_idletasks()
+        self.minsize(self.winfo_reqwidth(), self.winfo_reqheight())
+        self.grab_set()
+
+    def _close(self):
+        self.app._save_settings()
+        self.destroy()
+
+
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -4974,7 +5058,7 @@ class App(tk.Tk):
 
         # -- Format
         fmt = ttk.LabelFrame(opt, text='Format', padding=8)
-        fmt.grid(row=0, column=0, sticky='nsew', padx=(0, 4))
+        fmt.grid(row=0, column=0, columnspan=2, sticky='nsew')
         self.mode = tk.StringVar()
         ttk.Radiobutton(fmt, text='Video', value='video', variable=self.mode, command=self._on_mode).grid(
             row=0, column=0, sticky='w')
@@ -5007,63 +5091,7 @@ class App(tk.Tk):
         self.ent_langs = ttk.Entry(sf, textvariable=self.sub_langs, width=10)
         self.ent_langs.pack(side='left', padx=4)
 
-        # -- Extras
-        ext = ttk.LabelFrame(opt, text='Options', padding=8)
-        ext.grid(row=0, column=1, sticky='nsew', padx=(4, 0))
-        self.embed_thumb = tk.BooleanVar()
-        self.metadata = tk.BooleanVar()
-        self.chapters = tk.BooleanVar()
-        self.sponsorblock = tk.BooleanVar()
-        self.skip_existing = tk.BooleanVar()
-        ttk.Checkbutton(ext, text='Embed thumbnail', variable=self.embed_thumb).grid(row=0, column=0, sticky='w')
-        ttk.Checkbutton(ext, text='Embed metadata', variable=self.metadata).grid(row=0, column=1, sticky='w')
-        self.chk_chapters = ttk.Checkbutton(ext, text='Embed chapters', variable=self.chapters)
-        self.chk_chapters.grid(row=1, column=0, sticky='w')
-        ttk.Checkbutton(ext, text='Remove sponsors (SponsorBlock)', variable=self.sponsorblock).grid(
-            row=1, column=1, sticky='w')
-        ttk.Checkbutton(ext, text='Skip files that already exist', variable=self.skip_existing).grid(
-            row=2, column=0, columnspan=2, sticky='w')
-
-        self.playlist = tk.StringVar()
-        self.cookies_browser = tk.StringVar()
-        self.rate_limit = tk.StringVar()
-        ttk.Label(ext, text='Playlist links').grid(row=3, column=0, sticky='w', pady=(6, 0))
-        ttk.Combobox(ext, textvariable=self.playlist, values=PLAYLIST_MODES, state='readonly', width=18).grid(
-            row=3, column=1, sticky='w', pady=(6, 0))
-        ttk.Label(ext, text='Cookies from browser').grid(row=4, column=0, sticky='w')
-        ttk.Combobox(ext, textvariable=self.cookies_browser, values=BROWSERS, state='readonly', width=18).grid(
-            row=4, column=1, sticky='w', pady=2)
-        ttk.Label(ext, text='Speed limit (e.g. 2M)').grid(row=5, column=0, sticky='w')
-        ttk.Entry(ext, textvariable=self.rate_limit, width=20).grid(row=5, column=1, sticky='w')
-        self.parallel = tk.IntVar()
-        ttk.Label(ext, text='Simultaneous downloads').grid(row=6, column=0, sticky='w', pady=(2, 0))
-        ttk.Spinbox(ext, from_=1, to=10, textvariable=self.parallel, width=6, state='readonly',
-                    wrap=False).grid(row=6, column=1, sticky='w', pady=(2, 0))
-        self.only_new = tk.BooleanVar()
-        nf = ttk.Frame(ext)
-        nf.grid(row=7, column=0, columnspan=2, sticky='w', pady=(4, 0))
-        ttk.Checkbutton(nf, text='Only download new items (remember what I already have)',
-                        variable=self.only_new).pack(side='left')
-        ttk.Button(nf, text='Forget…', width=8, command=self._forget_history).pack(side='left', padx=(6, 0))
-        self.clean_on_cancel = tk.BooleanVar()
-        ttk.Checkbutton(ext, text='Delete unfinished files when I cancel', variable=self.clean_on_cancel).grid(
-            row=8, column=0, columnspan=2, sticky='w', pady=(2, 0))
-        self.go_easy_youtube = tk.BooleanVar()
-        ttk.Checkbutton(ext, text='Go easy on YouTube (pauses, max 2 at once — avoids the "not a bot" block)',
-                        variable=self.go_easy_youtube).grid(row=9, column=0, columnspan=2, sticky='w', pady=(2, 0))
-        self.pick_playlist_items = tk.BooleanVar()
-        ttk.Checkbutton(ext, text='Let me pick which items to get when I add a playlist, album or channel',
-                        variable=self.pick_playlist_items).grid(row=11, column=0, columnspan=2, sticky='w',
-                                                                 pady=(2, 0))
-        self.notify_done = tk.BooleanVar()
-        self.notify_sound = tk.BooleanVar()
-        self.tray_on_minimize = tk.BooleanVar()
-        nt = ttk.Frame(ext)
-        nt.grid(row=10, column=0, columnspan=2, sticky='w', pady=(2, 0))
-        ttk.Checkbutton(nt, text='Notify me when done', variable=self.notify_done).pack(side='left')
-        ttk.Checkbutton(nt, text='with a sound', variable=self.notify_sound).pack(side='left', padx=(10, 0))
-        ttk.Checkbutton(nt, text='Minimize to the tray', variable=self.tray_on_minimize).pack(side='left',
-                                                                                              padx=(10, 0))
+        self._make_option_vars()
 
         # -- Output
         out = ttk.LabelFrame(root, text='Output', padding=8)
@@ -5136,6 +5164,7 @@ class App(tk.Tk):
         ttk.Button(bar, text='Updates', command=lambda: self._check_updates(quiet=False)).pack(side='right', padx=(0, 10))
         ttk.Button(bar, text='Convert…', command=self._open_convert).pack(side='right', padx=(0, 6))
         ttk.Button(bar, text='Library', command=self._open_library).pack(side='right', padx=(0, 6))
+        ttk.Button(bar, text='Settings', command=self._open_settings).pack(side='right', padx=(0, 6))
         self.status = tk.StringVar(value='Ready')
         ttk.Label(bar, textvariable=self.status).pack(side='right', padx=(0, 16))
 
@@ -5277,8 +5306,11 @@ class App(tk.Tk):
             w.configure(state='readonly' if video else 'disabled')
         for w in (self.cb_afmt, self.cb_aq):
             w.configure(state='disabled' if video else 'readonly')
-        for w in (self.chk_subs, self.ent_langs, self.chk_chapters):
+        for w in (self.chk_subs, self.ent_langs):
             w.configure(state='normal' if video else 'disabled')
+        w = getattr(self, '_settings_win', None)
+        if w is not None and w.winfo_exists():
+            w.chk_chapters.configure(state='normal' if video else 'disabled')
         # show which folder this download will go to
         for mode, lbl in self.lbl_dirs.items():
             lbl.configure(style='Active.TLabel' if mode == self.mode.get() else 'TLabel')
@@ -5752,6 +5784,34 @@ class App(tk.Tk):
             w.lift()
             return
         self._convert_win = ConvertWindow(self, files)
+
+    def _make_option_vars(self):
+        """The download options that live in the Settings dialog (kept on the app so build_args and saved
+        settings work whether or not the dialog has been opened)."""
+        self.embed_thumb = tk.BooleanVar()
+        self.metadata = tk.BooleanVar()
+        self.chapters = tk.BooleanVar()
+        self.sponsorblock = tk.BooleanVar()
+        self.skip_existing = tk.BooleanVar()
+        self.playlist = tk.StringVar()
+        self.cookies_browser = tk.StringVar()
+        self.rate_limit = tk.StringVar()
+        self.parallel = tk.IntVar()
+        self.only_new = tk.BooleanVar()
+        self.clean_on_cancel = tk.BooleanVar()
+        self.go_easy_youtube = tk.BooleanVar()
+        self.pick_playlist_items = tk.BooleanVar()
+        self.notify_done = tk.BooleanVar()
+        self.notify_sound = tk.BooleanVar()
+        self.tray_on_minimize = tk.BooleanVar()
+
+    def _open_settings(self):
+        w = getattr(self, '_settings_win', None)
+        if w is not None and w.winfo_exists():
+            w.deiconify()
+            w.lift()
+            return
+        self._settings_win = SettingsDialog(self)
 
     def _open_library(self):
         w = getattr(self, '_library_win', None)
