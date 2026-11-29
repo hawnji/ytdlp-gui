@@ -867,6 +867,70 @@ except Exception:  # a future yt-dlp may move KickVODIE; then skip the Kick reco
     _KICK_EXTRACTORS = ()
 
 
+# ----- Kick: record a live stream from the start -----
+# yt-dlp can only rewind a Kick live feed a few seconds. But while a channel is live, Kick is already saving the
+# stream as a VOD (listed on the channel's Videos page and marked live). With "Record live from start" on, Grabbit
+# finds that in-progress VOD and has ffmpeg read it from its first segment, then keep following it until the stream
+# ends. (yt-dlp does the same for Twitch.) No such VOD (the streamer turned VODs off) -> recorded from now.
+try:
+    from yt_dlp.extractor.kick import KickIE
+
+    class KickLiveFromStartIE(KickIE):
+        IE_NAME = 'kick:live:fromstart'
+        _VALID_URL = KickIE._VALID_URL
+
+        def _real_extract(self, url):
+            live = super()._real_extract(url)
+            if not self.get_param('live_from_start'):
+                return live
+            self.to_screen(f'{live.get("uploader_id")}: Looking for the VOD Kick is saving, to record from the start')
+            try:
+                vod = self._live_vod(live)
+            except ExtractorError as e:
+                self.report_warning(f'Could not get the VOD of this live stream: {e.orig_msg}')
+                vod = None
+            if not vod:
+                return live
+            for f in vod['formats']:
+                f.setdefault('downloader_options', {}).update({'ffmpeg_args': ['-live_start_index', '0']})
+                f['is_from_start'] = True
+            return {**live, 'formats': vod['formats'], 'is_live': True}
+
+        def _live_vod(self, live):
+            creator_id, slug = live.get('channel_id'), live.get('uploader_id')
+            if not creator_id:
+                return None
+            videos = self._call_api(f'v1/channels/{creator_id}/videos', slug, note='Downloading channel VOD list')
+            started = live.get('release_timestamp') or live.get('timestamp')
+            pick = kick_pick_live_vod(traverse_obj(videos, ('data', ..., {dict})) or [], started)
+            if not pick:
+                return None
+            vod_url = f'{self._BASE_URL}/{slug}/videos/{pick}'
+            key = KickVODRecoverIE.ie_key() if _KICK_EXTRACTORS else KickVODIE.ie_key()
+            info = self._downloader.get_info_extractor(key).extract(vod_url)
+            return info if info and info.get('formats') else None
+
+    _KICK_EXTRACTORS = (KickLiveFromStartIE, *_KICK_EXTRACTORS)
+except Exception:  # a future yt-dlp may move KickIE; then Kick records live from now only
+    pass
+
+
+def kick_pick_live_vod(videos, started=None):
+    """The id of the VOD Kick is saving for the stream that is live now: one marked live, or (if Kick doesn't
+    mark it) the newest one that began within 10 minutes of the stream's start time."""
+    best = None
+    for v in videos:
+        vid = str_or_none(v.get('id'))
+        if not vid:
+            continue
+        ts = parse_iso8601(v.get('start_time')) or parse_iso8601(v.get('created_at'))
+        close = bool(started and ts and abs(ts - started) <= 600)
+        if v.get('is_live') is True or close:
+            if best is None or (ts or 0) > best[0]:
+                best = (ts or 0, vid)
+    return best[1] if best else None
+
+
 EXTRA_EXTRACTORS = (SunoIE, SunoPlaylistIE, SunoProfileIE, SunoLibraryIE, *_TWITCH_EXTRACTORS,
                     *_KICK_EXTRACTORS, *_YTM_EXTRACTORS)
 
@@ -879,9 +943,31 @@ def make_ydl(opts):
         ydl.add_info_extractor(ie)
         key = ie.ie_key()
         ydl._ies = {key: ydl._ies.pop(key), **ydl._ies}
+    _fallback_from_now(ydl)
     ydl.add_post_processor(RelayClipsPP(ydl), when='before_dl')
     ydl.add_post_processor(DupeNamePP(ydl), when='video')
     return ydl
+
+
+def _fallback_from_now(ydl):
+    """With "Record live from start" on, a live stream on a site that can't rewind (most sites) would fail with
+    "no formats that can be downloaded from the start". Record it from now instead, and say so."""
+    plain = ydl.process_video_result
+
+    def process_video_result(info_dict, download=True):
+        fmts = info_dict.get('formats') or []
+        if not (ydl.params.get('live_from_start') and info_dict.get('is_live') and fmts
+                and not any(f.get('is_from_start') for f in fmts)):
+            return plain(info_dict, download)
+        site = info_dict.get('extractor_key') or info_dict.get('extractor') or 'This site'
+        ydl.report_warning(f'{site} can\'t record this live stream from the start — recording from now instead')
+        ydl.params['live_from_start'] = False
+        try:
+            return plain(info_dict, download)
+        finally:
+            ydl.params['live_from_start'] = True
+
+    ydl.process_video_result = process_video_result
 
 
 # ---------- live streams ----------
@@ -6114,7 +6200,8 @@ class App(tk.Tk):
                  'Go easy on YouTube: pause a little between downloads so YouTube is less likely to block you'),
                 (self.pick_playlist_items, 'Pick playlist items', 'Pick items when adding a playlist'),
                 (self.tray_on_minimize, 'Minimize to the tray', 'Minimize to the tray instead of the taskbar'),
-                (self.live_from_start, 'Record live from start', 'Record live streams from the start'),
+                (self.live_from_start, 'Record live from start',
+                 'Record live streams from the start (YouTube, Twitch, Kick). Other sites record from now'),
                 (self.wait_live, 'Wait for live streams', "Wait for streams that haven't started yet"))):
             c = ttk.Checkbutton(ext, text=text, variable=var, style=sw_style)
             c.grid(row=i // 2, column=i % 2, sticky='ew', padx=(0, 10) if i % 2 == 0 else (10, 0), pady=1)
