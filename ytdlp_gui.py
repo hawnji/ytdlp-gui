@@ -928,6 +928,159 @@ def fit_tree_columns(tree, specs, padding=4):
             pass
 
 
+_PCT_RE = re.compile(r'(\d+(?:\.\d+)?)\s*%')
+
+
+class TreeProgressBars:
+    """Draws a progress bar, with its percentage on top, in one column of a Treeview.
+
+    A Treeview can't hold widgets, so each visible row gets a small Canvas laid over its cell.
+    The cell keeps its plain text ("45.2%"), which is what the bar is drawn from, so nothing else has to
+    change. The canvases follow scrolling, resizing and column drags, and pass clicks through to the list.
+    """
+    PAD_X, PAD_Y = 4, 4
+
+    def __init__(self, tree, column, palette, on_double=None, on_menu=None):
+        self.tree, self.column = tree, column
+        self.palette = palette          # callable returning the current colours
+        self.on_double, self.on_menu = on_double, on_menu
+        self.shown = {}                 # iid -> [outer canvas, inner canvas, signature]
+        self.spare = []
+        self._pending = False
+        for seq in ('<Configure>', '<B1-Motion>', '<ButtonRelease-1>', '<<TreeviewSelect>>', '<Map>'):
+            tree.bind(seq, lambda e: self.schedule(), add='+')
+        for opt in ('yscrollcommand', 'xscrollcommand'):
+            old = tree.cget(opt)
+            if old:
+                def cmd(*a, _old=str(old)):
+                    tree.tk.call(_old, *a)
+                    self.schedule()
+                tree.configure(**{opt: cmd})
+
+    def schedule(self):
+        if not self._pending:
+            self._pending = True
+            self.tree.after_idle(self.refresh)
+
+    # -- clicks on a bar act as clicks on its row
+    def _fwd(self, e, seq):
+        x = e.x_root - self.tree.winfo_rootx()
+        y = e.y_root - self.tree.winfo_rooty()
+        self.tree.event_generate(seq, x=x, y=y, rootx=e.x_root, rooty=e.y_root, state=e.state)
+        return 'break'
+
+    def _menu(self, e):
+        if self.on_menu:
+            ev = type('E', (), {})()
+            ev.x = e.x_root - self.tree.winfo_rootx()
+            ev.y = e.y_root - self.tree.winfo_rooty()
+            ev.x_root, ev.y_root, ev.widget = e.x_root, e.y_root, self.tree
+            self.on_menu(ev)
+        return 'break'
+
+    def _wheel(self, e, step=None):
+        if step is None:
+            step = -1 if e.delta > 0 else 1
+            if abs(e.delta) >= 120:
+                step *= abs(e.delta) // 120
+        self.tree.yview_scroll(step, 'units')
+        return 'break'
+
+    def _make(self):
+        if self.spare:
+            return self.spare.pop()
+        pair = []
+        for master in (self.tree, None):
+            c = tk.Canvas(master or pair[0], highlightthickness=0, borderwidth=0, cursor='')
+            c.bind('<ButtonPress-1>', lambda e: self._fwd(e, '<ButtonPress-1>'))
+            c.bind('<ButtonRelease-1>', lambda e: self._fwd(e, '<ButtonRelease-1>'))
+            c.bind('<Double-Button-1>', lambda e: (self.on_double and self.on_double(e), 'break')[1])
+            c.bind('<Button-3>', self._menu)
+            c.bind('<Button-2>' if sys.platform == 'darwin' else '<Control-Button-1>', self._menu)
+            c.bind('<MouseWheel>', self._wheel)
+            c.bind('<Button-4>', lambda e: self._wheel(e, -1))
+            c.bind('<Button-5>', lambda e: self._wheel(e, 1))
+            pair.append(c)
+        return [pair[0], pair[1], None]
+
+    def _hide(self, iid):
+        w = self.shown.pop(iid)
+        w[0].place_forget()
+        w[2] = None
+        self.spare.append(w)
+
+    def _visible_rows(self):
+        kids = self.tree.get_children()
+        if not kids:
+            return
+        try:
+            start = max(0, int(float(self.tree.yview()[0]) * len(kids)) - 1)
+        except (tk.TclError, ValueError):
+            start = 0
+        seen = False
+        for iid in kids[start:]:
+            box = self.tree.bbox(iid, self.column)
+            if box:
+                seen = True
+                yield iid, box
+            elif seen:
+                break
+
+    def refresh(self):
+        self._pending = False
+        try:
+            if not self.tree.winfo_exists():
+                return
+            p = self.palette()
+            sel = set(self.tree.selection())
+            want = {}
+            for iid, box in self._visible_rows():
+                text = str(self.tree.set(iid, self.column) or '').strip()
+                if text:
+                    want[iid] = (box, text)
+            for iid in [i for i in self.shown if i not in want]:
+                self._hide(iid)
+            for iid, (box, text) in want.items():
+                tags = self.tree.item(iid, 'tags') or ()
+                self._draw(iid, box, text, p, iid in sel, any(t in ('err', 'skip') for t in tags))
+        except tk.TclError:
+            pass
+
+    def _draw(self, iid, box, text, p, selected, faded):
+        x, y, w, h = (int(v) for v in box)
+        m = _PCT_RE.search(text)
+        frac = min(1.0, max(0.0, float(m.group(1)) / 100)) if m else 0.0
+        label = m.group(0).replace(' ', '') if m else text  # "…" while the size is still unknown
+        bx, by = self.PAD_X, self.PAD_Y
+        bw, bh = max(1, w - 2 * bx), max(1, h - 2 * by)
+        fw = int(round(bw * frac))
+        row_bg = p['select'] if selected else p['field']
+        fill = p['disabled'] if faded else p['accent']
+        on_fill = p['fg'] if faded else p['on_accent']
+        sig = (x, y, w, h, label, fw, row_bg, fill, on_fill, p['hover'], p['fg'])
+        if iid not in self.shown:
+            self.shown[iid] = self._make()
+        outer, inner, old = self.shown[iid]
+        if old == sig:
+            return
+        if not old or old[:4] != sig[:4]:
+            outer.place(in_=self.tree, x=x, y=y, width=w, height=h)
+        font = ('Segoe UI', 8, 'bold')
+        outer.configure(background=row_bg)
+        outer.delete('all')
+        outer.create_rectangle(bx, by, bx + bw - 1, by + bh - 1, fill=p['hover'], outline=p['hover'])
+        outer.create_text(w / 2, h / 2, text=label, fill=p['fg'], font=font)
+        # The filled part is its own canvas, so the label is clipped there and drawn in the contrasting colour
+        if fw > 0:
+            inner.configure(background=fill)
+            inner.delete('all')
+            inner.create_text(w / 2 - bx, h / 2 - by, text=label, fill=on_fill, font=font)
+            inner.place(x=bx, y=by, width=fw, height=bh)
+        else:
+            inner.place_forget()
+        self.shown[iid][2] = sig
+
+
 _URL_RE = re.compile(r'https?://[^\s<>"\'{}|\\^`\[\]]+', re.I)
 _SKIP_IES = {'Generic', 'KnownDRM', 'KnownPiracy', 'KnownLiability'}
 _IE_CLASSES = None
@@ -5343,6 +5496,8 @@ class App(tk.Tk):
         self.tree.bind('<Double-1>', self._open_row)
         self.tree.bind('<Button-3>', self._row_menu)
         self.tree.bind('<Button-2>' if sys.platform == 'darwin' else '<Control-Button-1>', self._row_menu)
+        self.bars = TreeProgressBars(self.tree, 'progress', lambda: self.palette,
+                                     on_double=self._open_row, on_menu=self._row_menu)
         self.row_paths = {}   # iid -> downloaded file
         self.row_urls = {}    # iid -> page link
         self.row_jobs = {}    # iid -> job to re-run if it failed
@@ -6338,6 +6493,7 @@ class App(tk.Tk):
                                 self.tree.item(iid, tags=('done',))
         except queue.Empty:
             pass
+        self.bars.schedule()  # redraw the progress bars that changed (cheap: only visible rows, only if changed)
         try:  # parts of the window can appear/disappear (update banner, options): keep the fit right
             need = self._root_frame.winfo_reqheight()
             if need != getattr(self, '_last_need', None):
