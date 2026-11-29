@@ -1792,6 +1792,16 @@ class Worker(threading.Thread):
         self._live_keys = set()     # items being recorded live: Cancel stops them and keeps the recording
         self._live_stopping = set()
         self._live_sizes = {}       # item -> {format: bytes}: "from the start" records video and audio side by side
+        # links added with Download while the batch runs go into the same queue (see add_jobs)
+        self._queue = queue.Queue()
+        self._jobs_lock = threading.Lock()
+        self._closed = False
+        self._add_total = None
+        # a live recording or a wait can last hours, so it doesn't hold one of the concurrent slots:
+        # a thread that takes one on gets a stand-in, and the extra thread leaves once things free up
+        self._threads = []
+        self._freed = set()         # threads busy with a live recording or a wait
+        self._spawn = None
         self.item_picks = dict(item_picks or {})  # playlist link -> ids of the only items to download
         self._name_claims = ({}, threading.Lock())  # file name -> id, so two songs never share a name
         self.format_overrides = dict(format_overrides or {})  # link -> exact format for that link only
@@ -1832,6 +1842,48 @@ class Worker(threading.Thread):
     def cancel_item(self, key):
         with self._lock:
             self.cancel_keys.add(key)
+
+    def add_jobs(self, urls, format_overrides=None, item_picks=None):
+        """Add links to the running batch. False if it is already finishing (start a new one instead)."""
+        with self._jobs_lock:
+            if self._closed or self.cancel.is_set() or self._add_total is None:
+                return False
+            self.format_overrides.update(format_overrides or {})
+            self.item_picks.update(item_picks or {})
+            for u in urls:
+                job = ('url', u, None)
+                self.jobs.append(job)
+                self._queue.put(job)
+            self._add_total(len(urls))
+        self._fill_slots()
+        return True
+
+    def _free_slot(self):
+        """This thread will be busy for a long time (live recording or waiting): let another thread in."""
+        with self._lock:
+            self._freed.add(threading.get_ident())
+        self._fill_slots()
+
+    def _fill_slots(self):
+        with self._lock:
+            alive = [t for t in self._threads if t.is_alive()]
+            need = self.parallel + len(self._freed) - len(alive)
+            if self._spawn is None or need <= 0 or self._closed:
+                return
+            for _ in range(need):
+                t = threading.Thread(target=self._spawn, daemon=True)
+                self._threads.append(t)
+                t.start()
+
+    def _thread_should_leave(self):
+        """After a job: True if this thread is an extra one that is no longer needed."""
+        with self._lock:
+            self._freed.discard(threading.get_ident())
+            alive = [t for t in self._threads if t.is_alive() and not getattr(t, '_leaving', False)]
+            if len(alive) > self.parallel + len(self._freed):
+                threading.current_thread()._leaving = True
+                return True
+            return False
 
     def live_should_stop(self, key):
         """Called while a live stream records: True once the user has cancelled it (or the whole batch)."""
@@ -2024,6 +2076,7 @@ class Worker(threading.Thread):
             else:
                 delay = offline                  # a channel that isn't live: check every minute
             if tries == 1:
+                self._free_slot()
                 when = (f'starts {time.strftime("%a %H:%M", time.localtime(release))}' if release and release > now
                         else 'not live yet')
                 self.q.put(('log', f'Waiting for {title or url} to go live ({when}). '
@@ -2043,7 +2096,7 @@ class Worker(threading.Thread):
                 self.cancel.wait(min(1, left))
 
     def _run_jobs(self, base_opts):
-        jobs = queue.Queue()
+        jobs = self._queue
         stop = threading.Event()
         counts = {'total': 0, 'done': 0}
 
@@ -2060,6 +2113,7 @@ class Worker(threading.Thread):
         for job in self.jobs:
             jobs.put(job)
         add_total(len(self.jobs))
+        self._add_total = add_total
 
         def video_key(kind, item, info=None):
             if kind == 'url':
@@ -2127,6 +2181,9 @@ class Worker(threading.Thread):
                         if kind == 'url':
                             self.q.put(('log', f'=== {item}'))
                             entries, info = self._expand(ydl, item)
+                            if entries is None and info and (info.get('is_live')
+                                                             or info.get('live_status') == 'is_live'):
+                                self._free_slot()
                             if entries is None:
                                 if info is not None and not claim(video_key('url', item, info), item):
                                     self.q.put(('log', f'Skipping {info.get("title") or item}: '
@@ -2177,6 +2234,8 @@ class Worker(threading.Thread):
                             if item.get('id'):
                                 self.q.put(('item_dup', {'key': item['id']}))
                         else:
+                            if item.get('live_status') == 'is_live':
+                                self._free_slot()
                             ydl_for(kind).process_ie_result(dict(item), download=True, extra_info=extra)
                         if getattr(self._tl, 'errors', 0) > before:
                             failed(kind, item, extra, info)
@@ -2202,12 +2261,19 @@ class Worker(threading.Thread):
                         finish_one()
                     finally:
                         jobs.task_done()
+                    if self._thread_should_leave():
+                        break
 
-        threads = [threading.Thread(target=worker, daemon=True) for _ in range(self.parallel)]
-        for t in threads:
-            t.start()
+        self._spawn = worker
+        self._fill_slots()
         # wait until every job is done, or every thread has died (never hang)
-        while jobs.unfinished_tasks and any(t.is_alive() for t in threads):
+        while True:
+            with self._jobs_lock:
+                with self._lock:
+                    threads = list(self._threads)
+                if not (jobs.unfinished_tasks and any(t.is_alive() for t in threads)):
+                    self._closed = True  # from here on, Download starts a new batch instead
+                    break
             time.sleep(0.2)
         stop.set()
         for t in threads:
@@ -5723,6 +5789,9 @@ class App(tk.Tk):
         self.btn_go.pack(side='left')
         self.btn_cancel = ttk.Button(bar, text='Cancel', command=self._cancel, state='disabled')
         self.btn_cancel.pack(side='left', padx=6)
+        self.btn_stop_live = ttk.Button(bar, text='■  Stop & save selected', command=self._stop_selected_live,
+                                        state='disabled')
+        self.btn_stop_live.pack(side='left', padx=(0, 6))
         ttk.Button(bar, text='Clear list', command=self._clear_list).pack(side='left')
         self.btn_retry = ttk.Button(bar, text='↻  Retry failed', command=self._retry_failed, state='disabled')
         self.btn_retry.pack(side='left', padx=6)
@@ -5951,7 +6020,11 @@ class App(tk.Tk):
         return bool(self.worker and self.worker.is_alive())
 
     def _start(self, jobs=None):
-        if self._busy() or self._updating:
+        if self._updating:
+            return
+        if self._busy():
+            if not jobs:
+                self._add_to_batch()
             return
         urls = jobs or list(dict.fromkeys(self._urls()))  # the same link twice only downloads once
         if not urls:
@@ -5981,7 +6054,6 @@ class App(tk.Tk):
         os.makedirs(out_folder(s), exist_ok=True)
         self._save_settings()
         self.progress['value'] = 0
-        self.btn_go.configure(state='disabled')
         self.btn_cancel.configure(state='normal')
         self.btn_retry.configure(state='disabled')
         self.status.set(f'Retrying {len(urls)} item(s)…' if jobs else f'Downloading {len(urls)} link(s)…')
@@ -6009,6 +6081,43 @@ class App(tk.Tk):
         self.worker.start()
         if not jobs:  # a new batch (retries are re-runs of this one): remember it until it finishes
             save_pending('batch', urls, self.format_overrides, self.item_picks)
+
+    def _add_to_batch(self):
+        """Download pressed while a batch runs (say, a live stream is recording): add the new links to it."""
+        w = self.worker
+        urls = [u for u in dict.fromkeys(self._urls()) if u not in set(w.urls)]
+        if not urls:
+            self.status.set('Those links are already downloading — paste new ones to add them')
+            return
+        if w.cancel.is_set():
+            messagebox.showinfo(APP_NAME, 'The current downloads are still cancelling. Try again in a moment.')
+            return
+        picks = {u: set(ids) for u, ids in self.item_picks.items() if u in urls}
+        overrides = {u: f for u, f in self.format_overrides.items() if u in urls}
+        if not w.add_jobs(urls, overrides, picks):
+            self.after(500, self._start)  # the batch is just finishing: start these as a new one
+            return
+        note = ''
+        try:
+            if build_args(self._collect()) != w.args[:len(build_args(self._collect()))]:
+                note = ' — they use the settings the running downloads started with'
+        except ValueError:
+            pass
+        self._log(f'Added {len(urls)} link(s) to the downloads already running{note}')
+        self.status.set(f'Added {len(urls)} link(s)')
+        save_pending('batch', w.urls, self.format_overrides, self.item_picks)
+
+    def _live_rows(self, iids):
+        return [i for i in iids if self.tree.exists(i) and self.tree.set(i, 'status') == 'Recording live']
+
+    def _stop_selected_live(self):
+        self._cancel_rows(self._live_rows(self.tree.selection()))
+
+    def _update_stop_button(self):
+        live = self._busy() and self._live_rows(self.tree.selection())
+        state = 'normal' if live else 'disabled'
+        if str(self.btn_stop_live.cget('state')) != state:
+            self.btn_stop_live.configure(state=state)
 
     def _ask_clip_many(self, what, clip):
         """True = clip every item, False = download them whole, None = cancel."""
@@ -6800,6 +6909,7 @@ class App(tk.Tk):
                                 self.tree.item(iid, tags=('done',))
         except queue.Empty:
             pass
+        self._update_stop_button()
         self.bars.schedule()  # redraw the progress bars that changed (cheap: only visible rows, only if changed)
         try:  # parts of the window can appear/disappear (update banner, options): keep the fit right
             need = self._root_frame.winfo_reqheight()
