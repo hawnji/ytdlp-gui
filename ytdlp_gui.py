@@ -5477,10 +5477,12 @@ def _png_image(data, master=None):
 
 
 class Tip:
-    """A small tooltip that shows `text` when the pointer rests on `widget`."""
+    """A small tooltip that shows `text` when the pointer rests on `widget`, in the app's theme colours
+    with a border, so it stands out from whatever is behind it."""
 
     def __init__(self, widget, text):
         self.widget, self.text, self.win, self.job = widget, text, None, None
+        widget._tip = self
         widget.bind('<Enter>', self._enter, add='+')
         widget.bind('<Leave>', self._leave, add='+')
         widget.bind('<ButtonPress>', self._leave, add='+')
@@ -5489,16 +5491,34 @@ class Tip:
         self._leave()
         self.job = self.widget.after(450, self._show)
 
+    def _colours(self):
+        p = getattr(self.widget._root(), 'palette', None) or PALETTES['dark']
+        return p['surface'], p['fg'], p['muted']
+
     def _show(self):
         self.job = None
         try:
-            x = self.widget.winfo_rootx() + 4
-            y = self.widget.winfo_rooty() + self.widget.winfo_height() + 4
+            bg, fg, edge = self._colours()
             self.win = tw = tk.Toplevel(self.widget)
             tw.wm_overrideredirect(True)
+            try:
+                tw.wm_attributes('-topmost', True)
+            except tk.TclError:
+                pass
+            frame = tk.Frame(tw, background=edge, padx=1, pady=1)  # the 1px border
+            frame.pack()
+            tk.Label(frame, text=self.text, bg=bg, fg=fg, padx=9, pady=5, justify='left',
+                     wraplength=340, font=('Segoe UI', 9)).pack()
+            tw.update_idletasks()
+            # below the widget, kept on screen
+            x = self.widget.winfo_rootx() + 4
+            y = self.widget.winfo_rooty() + self.widget.winfo_height() + 4
+            sw, sh = tw.winfo_screenwidth(), tw.winfo_screenheight()
+            w, h = tw.winfo_reqwidth(), tw.winfo_reqheight()
+            x = max(0, min(x, sw - w - 4))
+            if y + h > sh - 4:
+                y = self.widget.winfo_rooty() - h - 4
             tw.wm_geometry(f'+{x}+{y}')
-            tk.Label(tw, text=self.text, bg='#2b2d31', fg='#f2f2f2', padx=8, pady=4, justify='left',
-                     wraplength=320, font=('Segoe UI', 9)).pack()
         except tk.TclError:
             self.win = None
 
@@ -5513,6 +5533,35 @@ class Tip:
                 pass
             self.win = None
 
+
+# Tooltips for the main window's buttons, checkboxes and fields, by their label
+MAIN_TIPS = {
+    'Search': 'Search the site picked beside it and pick results to download',
+    'Paste': 'Paste the links on your clipboard into the box',
+    'Clear': 'Empty the links box',
+    'From file…': 'Load links from a text file, one per line',
+    'Formats…': 'See every format of the link your cursor is on, and pick an exact one',
+    'Pick items…': 'Choose which videos to download from the playlist or channel link your cursor is on',
+    'Download': 'Download every link in the box (Ctrl+Enter). While downloads run, new links join them',
+    '⬇  Download': 'Download every link in the box (Ctrl+Enter). While downloads run, new links join them',
+    'Cancel': 'Stop all downloads',
+    '■  Stop & save selected': 'Stop the live recordings you selected in the list and keep what was recorded',
+    'Clear list': 'Remove everything from the downloads list (the files stay)',
+    '↻  Retry failed': 'Try the downloads that failed again',
+    'Forget…': 'Choose items to forget, so "Only get new items" downloads them again',
+    'Only get new items': 'Skip anything you have downloaded before (useful for channels and playlists)',
+    'Notify when done': 'Show a notification when the downloads finish',
+    'with sound': 'Play a sound with the notification',
+    'Embed subtitles, languages': 'Put subtitles inside the video, in the languages typed beside it (e.g. en.* or en,fr)',
+    'Add song ID to Suno names': "Add the song's ID to Suno file names, so songs with the same title don't overwrite each other",
+    'Preview…': 'Watch or listen to the link your cursor is on, and mark the part to keep',
+    'Precise cut': 'Cut exactly at the times you set (slower). Off: faster, but may start a few seconds early',
+    'Pick…': 'Browse every yt-dlp option and add one to Extra arguments',
+    'Show command': 'Show the yt-dlp command these settings make',
+    'Video': 'Download video (with its sound)',
+    'Audio only': 'Download just the sound, converted to the audio format below',
+    '✕': 'Clear the clip times',
+}
 
 SIDEBAR_WIDTH = 430
 THUMB_W, THUMB_H = 64, 36
@@ -5857,7 +5906,7 @@ class App(tk.Tk):
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
         side_w = max(round(SIDEBAR_WIDTH * self._ui_scale), self._root_frame.winfo_reqwidth())
         # never so narrow that the downloads list has no room beside the sidebar
-        self.minsize(min(side_w + round(560 * self._ui_scale), sw - 40), 460)
+        self.minsize(min(side_w + round(720 * self._ui_scale), sw - 40), 460)
         geo = self.settings.get('_window') or ''
         m = re.match(r'^(\d+)x(\d+)\+(-?\d+)\+(-?\d+)$', geo)
         if m:
@@ -5941,13 +5990,15 @@ class App(tk.Tk):
             f.pack(fill='x')
             return f
 
-        def field(parent, label, widget_factory, row, col, padx=(0, 0)):
+        def field(parent, label, widget_factory, row, col, padx=(0, 0), tip=None):
             box = ttk.Frame(parent, style='Side.TFrame')
             box.grid(row=row, column=col, sticky='ew', padx=padx, pady=(0, 6))
             lbl = ttk.Label(box, text=label, style='SideHint.TLabel')
             lbl.pack(anchor='w', pady=(0, 2))
             w = widget_factory(box)
             w.pack(fill='x')
+            if tip:
+                Tip(w, tip)
             return w
 
         def icon_button(parent, name, text, tip, command, where='side', style='Icon.Side.TButton'):
@@ -6074,15 +6125,17 @@ class App(tk.Tk):
         nums.columnconfigure(1, weight=1, uniform='n')
         field(nums, 'Concurrent Download Limit', lambda m: ttk.Spinbox(
             m, from_=1, to=10, textvariable=self.parallel, width=4, state='readonly', wrap=False,
-            style='Side.TSpinbox'), 0, 0, (0, 6))
+            style='Side.TSpinbox'), 0, 0, (0, 6), 'How many downloads run at the same time (1 to 10)')
         field(nums, 'Speed limit, e.g. 2M', lambda m: ttk.Entry(m, textvariable=self.rate_limit, width=8,
-                                                                 style='Side.TEntry'), 0, 1, (6, 0))
+                                                                 style='Side.TEntry'), 0, 1, (6, 0),
+              'Most bytes per second for each download, e.g. 500K or 2M. Leave empty for no limit')
         field(nums, 'Playlist links', lambda m: ttk.Combobox(
             m, textvariable=self.playlist, values=PLAYLIST_MODES, state='readonly', width=12,
-            style='Side.TCombobox'), 1, 0, (0, 6))
+            style='Side.TCombobox'), 1, 0, (0, 6), 'What to download when a link is a video inside a playlist')
         field(nums, 'Cookies from', lambda m: ttk.Combobox(
             m, textvariable=self.cookies_browser, values=BROWSERS, state='readonly', width=12,
-            style='Side.TCombobox'), 1, 1, (6, 0))
+            style='Side.TCombobox'), 1, 1, (6, 0),
+              'Use the sign-in from this browser, for private, age-restricted or members-only videos')
         nf = ttk.Frame(ext, style='Side.TFrame')
         nf.grid(row=5, column=0, columnspan=2, sticky='ew', pady=(2, 0))
         ttk.Checkbutton(nf, text='Only get new items', variable=self.only_new, style='Side.TCheckbutton').pack(
@@ -6207,38 +6260,45 @@ class App(tk.Tk):
         self.lbl_overrides.bind('<Button-1>', lambda e: self._clear_overrides())
         row = ttk.Frame(inner, style='Card.TFrame')
         row.pack(fill='x', pady=(8, 0))
-        ttk.Button(row, text='Paste', command=self._paste).pack(side='left')
-        ttk.Button(row, text='Clear', command=lambda: self.url_text.delete('1.0', 'end')).pack(side='left', padx=(6, 0))
-        ttk.Button(row, text='From file…', command=self._load_urls).pack(side='left', padx=(6, 0))
-        ttk.Button(row, text='Formats…', command=self._open_formats).pack(side='left', padx=(6, 0))
-        ttk.Button(row, text='Pick items…', command=self._open_picker).pack(side='left', padx=(6, 0))
-        c = ttk.Checkbutton(row, text='Clear links when finished', variable=self.clear_done, style='Card.TCheckbutton')
-        c.pack(side='right')
-        Tip(c, 'Clear links when finished (failed ones stay)')
-        c = ttk.Checkbutton(row, text='Watch clipboard', variable=self.watch_clipboard, command=self._on_watch_toggle,
-                            style='Card.TCheckbutton')
-        c.pack(side='right', padx=(0, 16))
+        btns = ttk.Frame(row, style='Card.TFrame')
+        ttk.Button(btns, text='Paste', command=self._paste).pack(side='left')
+        ttk.Button(btns, text='Clear', command=lambda: self.url_text.delete('1.0', 'end')).pack(side='left', padx=(6, 0))
+        ttk.Button(btns, text='From file…', command=self._load_urls).pack(side='left', padx=(6, 0))
+        ttk.Button(btns, text='Formats…', command=self._open_formats).pack(side='left', padx=(6, 0))
+        ttk.Button(btns, text='Pick items…', command=self._open_picker).pack(side='left', padx=(6, 0))
+        checks = ttk.Frame(row, style='Card.TFrame')
+        c = ttk.Checkbutton(checks, text='Watch clipboard', variable=self.watch_clipboard,
+                            command=self._on_watch_toggle, style='Card.TCheckbutton')
+        c.pack(side='left')
         Tip(c, 'Watch clipboard: links you copy are added automatically')
+        c = ttk.Checkbutton(checks, text='Clear links when finished', variable=self.clear_done,
+                            style='Card.TCheckbutton')
+        c.pack(side='left', padx=(16, 0))
+        Tip(c, 'Clear links when finished (failed ones stay)')
+        self._wrap_row(row, btns, checks)
 
         # -- Downloads header and buttons
         bar = ttk.Frame(main)
         bar.pack(fill='x', pady=(14, 8))
-        ttk.Label(bar, text='Downloads', style='Title.TLabel').pack(side='left')
+        ttl = ttk.Frame(bar)
+        ttk.Label(ttl, text='Downloads', style='Title.TLabel').pack(side='left')
         self.status = tk.StringVar(value='Ready')
-        ttk.Label(bar, textvariable=self.status, style='Hint.TLabel').pack(side='left', padx=(12, 0), pady=(4, 0))
-        self.btn_go = ttk.Button(bar, text='⬇  Download', style='Accent.TButton', command=self._start)
-        self.btn_go.pack(side='right')
+        ttk.Label(ttl, textvariable=self.status, style='Hint.TLabel').pack(side='left', padx=(12, 0), pady=(4, 0))
+        acts = ttk.Frame(bar)
+        self.btn_cancel = ttk.Button(acts, text='Cancel', command=self._cancel, state='disabled')
+        self.btn_cancel.pack(side='left')
+        self.btn_stop_live = ttk.Button(acts, text='■  Stop & save selected', command=self._stop_selected_live,
+                                        state='disabled', style='Danger.TButton')
+        self.btn_stop_live.pack(side='left', padx=(6, 0))
+        ttk.Button(acts, text='Clear list', command=self._clear_list).pack(side='left', padx=(6, 0))
+        self.btn_retry = ttk.Button(acts, text='↻  Retry failed', command=self._retry_failed, state='disabled')
+        self.btn_retry.pack(side='left', padx=(6, 0))
+        self.btn_go = ttk.Button(acts, text='⬇  Download', style='Accent.TButton', command=self._start)
+        self.btn_go.pack(side='left', padx=(8, 0))
         if _icon_png('download', '#000000', 8) is not None:
             self.btn_go.configure(text='Download', compound='left')
             self._icon_buttons.append((self.btn_go, 'download', 'accent'))
-        self.btn_retry = ttk.Button(bar, text='↻  Retry failed', command=self._retry_failed, state='disabled')
-        self.btn_retry.pack(side='right', padx=(0, 8))
-        ttk.Button(bar, text='Clear list', command=self._clear_list).pack(side='right', padx=(0, 6))
-        self.btn_stop_live = ttk.Button(bar, text='■  Stop & save selected', command=self._stop_selected_live,
-                                        state='disabled', style='Danger.TButton')
-        self.btn_stop_live.pack(side='right', padx=(0, 6))
-        self.btn_cancel = ttk.Button(bar, text='Cancel', command=self._cancel, state='disabled')
-        self.btn_cancel.pack(side='right', padx=(0, 6))
+        self._wrap_row(bar, ttl, acts)
 
         # -- Queue + log
         pane = ttk.PanedWindow(main, orient='vertical')
@@ -6303,6 +6363,48 @@ class App(tk.Tk):
             self._icon_buttons.append((self._search_icon_label, 'search', 'muted'))
 
         self.bind('<Control-Return>', lambda e: self._start())
+        self._add_tips()
+
+    def _add_tips(self):
+        """Give every button, checkbox and switch in the main window a tooltip (the ones made above keep theirs)."""
+        for w in self._all_widgets(self, (ttk.Button, ttk.Checkbutton, tk.Radiobutton, tk.Checkbutton)):
+            if getattr(w, '_tip', None) is not None:
+                continue
+            try:
+                text = str(w.cget('text'))
+            except tk.TclError:
+                continue
+            if text in MAIN_TIPS:
+                Tip(w, MAIN_TIPS[text])
+        fields = ((self.cb_quality, 'The highest video quality to get (lower if the video has no such size)'),
+                  (self.cb_container, 'The video file type'),
+                  (self.cb_afmt, 'The audio file type, for Audio only'),
+                  (self.cb_aq, 'Audio quality for Audio only: Best keeps the original quality'),
+                  (self.ent_langs, 'Subtitle languages, e.g. en.* or en,fr'))
+        for w, text in fields:
+            Tip(w, text)
+
+    def _wrap_row(self, bar, left, right):
+        """Keep `left` and `right` side by side in `bar`, or put `right` on a row of its own below `left`
+        when the window is too narrow for both (so no button gets squeezed or cut off)."""
+        state = {'wide': None}
+
+        def fit(first=False):
+            need = left.winfo_reqwidth() + right.winfo_reqwidth() + 24
+            wide = True if first else bar.winfo_width() >= need
+            if wide == state['wide']:
+                return
+            state['wide'] = wide
+            left.pack_forget()
+            right.pack_forget()
+            if wide:
+                left.pack(side='left')
+                right.pack(side='right')
+            else:
+                left.pack(side='top', anchor='w')
+                right.pack(side='top', anchor='e', pady=(8, 0))
+        bar.bind('<Configure>', lambda e: fit(), add='+')
+        fit(True)
 
     # ---------- thumbnails in the downloads list ----------
     def _want_thumb(self, iid, url):
