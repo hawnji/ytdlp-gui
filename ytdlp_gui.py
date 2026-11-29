@@ -1550,6 +1550,66 @@ def human_eta(s):
     return f'{h}:{m:02d}:{sec:02d}' if h else f'{m}:{sec:02d}'
 
 
+class RateMeter:
+    """Steady download speed and ETA for one item.
+
+    yt-dlp's own numbers are instantaneous: they swing with every fragment, come back empty between fragments
+    and reset when the video part ends and the audio part starts. This measures bytes over the last few seconds
+    instead, carries the count across parts, eases the result in, and keeps the last value rather than going blank.
+    """
+
+    WINDOW = 5.0     # seconds of samples the speed is measured over
+    EASE = 2.0       # time constant (s) for easing a new reading in
+    REFRESH = 0.5    # how often the shown text may change
+
+    def __init__(self):
+        self.samples = []          # (time, bytes counted across all parts)
+        self.part = None
+        self.part_done = 0         # bytes so far in the current part
+        self.offset = 0            # bytes from earlier parts
+        self.speed = None          # eased bytes/s
+        self.speed_t = None
+        self.shown = ('', '')
+        self.shown_t = 0.0
+
+    def update(self, part, done, total=None, hint_speed=None, hint_eta=None, now=None):
+        """Feed one progress report; returns the (speed, eta) text to show."""
+        now = time.time() if now is None else now
+        done = done or 0
+        if part != self.part:
+            self.offset += self.part_done  # the next part (audio after video) adds on, it doesn't start over
+            self.part, self.part_done = part, 0
+        elif done < self.part_done:        # the part restarted: don't count it as going backwards
+            self.offset += self.part_done - done
+        self.part_done = done
+        count = self.offset + done
+        if not self.samples or now > self.samples[-1][0] or count != self.samples[-1][1]:
+            self.samples.append((now, count))
+        # keep one sample at or before the window's start so the span covers the whole window
+        while len(self.samples) > 2 and self.samples[1][0] <= now - self.WINDOW:
+            self.samples.pop(0)
+        (t0, b0), (t1, b1) = self.samples[0], self.samples[-1]
+        raw = (b1 - b0) / (t1 - t0) if t1 - t0 >= 1.0 else hint_speed
+        if raw is not None:
+            if self.speed is None:
+                self.speed = raw
+            else:
+                a = 1 - 2.718281828 ** (-max(0.0, now - self.speed_t) / self.EASE)
+                self.speed += a * (raw - self.speed)
+            self.speed_t = now
+        if now - self.shown_t < self.REFRESH and self.shown[0]:
+            return self.shown
+        speed_txt = f'{human_bytes(self.speed)}/s' if self.speed and self.speed >= 1 else self.shown[0]
+        if total and self.speed and self.speed >= 1:
+            eta_txt = human_eta(max(0, total - done) / self.speed)
+        elif hint_eta is not None:
+            eta_txt = human_eta(hint_eta)
+        else:
+            eta_txt = self.shown[1]
+        self.shown, self.shown_t = (speed_txt, eta_txt), now
+        return self.shown
+
+
 def open_path(path):
     try:
         if sys.platform.startswith('win'):
@@ -1792,6 +1852,7 @@ class Worker(threading.Thread):
         self._live_keys = set()     # items being recorded live: Cancel stops them and keeps the recording
         self._live_stopping = set()
         self._live_sizes = {}       # item -> {format: bytes}: "from the start" records video and audio side by side
+        self._meters = {}           # item -> RateMeter: steady speed and ETA across fragments and parts
         # links added with Download while the batch runs go into the same queue (see add_jobs)
         self._queue = queue.Queue()
         self._jobs_lock = threading.Lock()
@@ -1922,6 +1983,7 @@ class Worker(threading.Thread):
                 sizes = self._live_sizes.setdefault(key, {})
                 sizes[info.get('format_id') or d.get('tmpfilename') or '?'] = done
                 done = sum(sizes.values())
+                speed, _ = self._meters.setdefault(key, RateMeter()).update('live', done, hint_speed=d.get('speed'))
             self.q.put(('progress', {
                 'key': key, 'live': True,
                 'title': info.get('title') or os.path.basename(d.get('filename') or ''),
@@ -1929,11 +1991,15 @@ class Worker(threading.Thread):
                 'status': d.get('status'),
                 'elapsed': d.get('elapsed'),
                 'size': human_bytes(done) if done else '',
-                'speed': (human_bytes(d['speed']) + '/s') if d.get('speed') else '',
+                'speed': speed,
                 'stopping': key in self._live_stopping,
                 'pct': None, 'eta': '', 'fragment': (None, None), 'format_id': info.get('format_id'),
             }))
             return
+        with self._lock:
+            speed, eta = self._meters.setdefault(key, RateMeter()).update(
+                info.get('format_id') or d.get('tmpfilename'), done, total,
+                hint_speed=d.get('speed'), hint_eta=d.get('eta'))
         self.q.put(('progress', {
             'key': key,
             'title': info.get('title') or os.path.basename(d.get('filename') or ''),
@@ -1941,8 +2007,8 @@ class Worker(threading.Thread):
             'status': d.get('status'),
             'pct': (done / total * 100) if total else None,
             'size': human_bytes(total),
-            'speed': (human_bytes(d['speed']) + '/s') if d.get('speed') else '',
-            'eta': human_eta(d.get('eta')),
+            'speed': speed,
+            'eta': eta,
             'fragment': (d.get('fragment_index'), d.get('fragment_count')),
             'format_id': info.get('format_id'),
         }))
@@ -6780,8 +6846,8 @@ class App(tk.Tk):
                         if pct is not None and self._overall_total <= 1:
                             self.progress['value'] = pct
                     elif st == 'finished':
+                        # keep the speed showing: the audio part often follows the video part straight away
                         self.tree.set(iid, 'progress', '100%')
-                        self.tree.set(iid, 'speed', '')
                         self.tree.set(iid, 'eta', '')
                         self.tree.set(iid, 'status', 'Downloaded')
                     elif st == 'error':
@@ -6792,6 +6858,8 @@ class App(tk.Tk):
                     name = (data['pp'] or '').replace('FFmpeg', '').replace('PP', '') or 'Processing'
                     if data['pp'] != 'MoveFiles':
                         self.tree.set(iid, 'status', f'Processing ({name})')
+                    self.tree.set(iid, 'speed', '')
+                    self.tree.set(iid, 'eta', '')
                 elif kind == 'skipped':
                     iid = self.rows.get(data['key']) if data.get('key') else None
                     if iid is None:
@@ -6820,6 +6888,8 @@ class App(tk.Tk):
                     iid = self._row(data['key'])
                     self.tree.set(iid, 'status', '✔ Done')
                     self.tree.set(iid, 'progress', '100%')
+                    self.tree.set(iid, 'speed', '')
+                    self.tree.set(iid, 'eta', '')
                     self.tree.item(iid, tags=('done',))
                     self.row_paths[iid] = data['path']
                     self.row_jobs.pop(iid, None)
