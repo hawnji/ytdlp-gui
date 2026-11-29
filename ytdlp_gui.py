@@ -4660,90 +4660,6 @@ def play_done_sound():
             pass
 
 
-class SettingsDialog(tk.Toplevel):
-    """Grouped download options, opened from the Settings button. Reads and writes the app's option
-    variables directly, so changes take effect immediately; closing saves them."""
-
-    def __init__(self, app):
-        super().__init__(app)
-        self.app = app
-        p = app.palette
-        self.title(f'{APP_NAME} settings')
-        self.configure(bg=p['bg'])
-        self.resizable(False, False)
-        self.transient(app)
-        frm = ttk.Frame(self, padding=16)
-        frm.pack(fill='both', expand=True)
-
-        def section(title, first=False):
-            ttk.Label(frm, text=title, font=('Segoe UI', 11, 'bold')).pack(anchor='w', pady=(0 if first else 12, 4))
-            f = ttk.Frame(frm)
-            f.pack(fill='x', padx=(2, 0))
-            return f
-
-        f = section('Files', first=True)
-        r = ttk.Frame(f)
-        r.pack(fill='x')
-        ttk.Checkbutton(r, text='Embed thumbnail', variable=app.embed_thumb).pack(side='left')
-        ttk.Checkbutton(r, text='Embed metadata', variable=app.metadata).pack(side='left', padx=(16, 0))
-        r = ttk.Frame(f)
-        r.pack(fill='x')
-        self.chk_chapters = ttk.Checkbutton(r, text='Embed chapters (video)', variable=app.chapters)
-        self.chk_chapters.pack(side='left')
-        ttk.Checkbutton(r, text='Remove sponsors (SponsorBlock)', variable=app.sponsorblock).pack(
-            side='left', padx=(16, 0))
-        ttk.Checkbutton(f, text='Skip files that already exist', variable=app.skip_existing).pack(anchor='w')
-
-        f = section('Downloading')
-        r = ttk.Frame(f)
-        r.pack(fill='x', pady=(0, 2))
-        ttk.Label(r, text='At once').pack(side='left')
-        ttk.Spinbox(r, from_=1, to=10, textvariable=app.parallel, width=5, state='readonly', wrap=False).pack(
-            side='left', padx=(8, 18))
-        ttk.Label(r, text='Speed limit (e.g. 2M)').pack(side='left')
-        ttk.Entry(r, textvariable=app.rate_limit, width=10).pack(side='left', padx=(8, 0))
-        ttk.Checkbutton(f, text='Delete unfinished files when I cancel', variable=app.clean_on_cancel).pack(anchor='w')
-        ttk.Checkbutton(f, text='Go easy on YouTube (pauses, max 2 at once — avoids the "not a bot" block)',
-                        variable=app.go_easy_youtube).pack(anchor='w')
-        r = ttk.Frame(f)
-        r.pack(fill='x')
-        ttk.Checkbutton(r, text='Only download new items (remember what I already have)',
-                        variable=app.only_new).pack(side='left')
-        ttk.Button(r, text='Forget…', width=8, command=app._forget_history).pack(side='left', padx=(6, 0))
-
-        f = section('Playlists & sites')
-        ttk.Checkbutton(f, text='Let me pick which items to get when I add a playlist, album or channel',
-                        variable=app.pick_playlist_items).pack(anchor='w')
-        r = ttk.Frame(f)
-        r.pack(fill='x', pady=(2, 0))
-        ttk.Label(r, text='Playlist links').pack(side='left')
-        ttk.Combobox(r, textvariable=app.playlist, values=PLAYLIST_MODES, state='readonly', width=16).pack(
-            side='left', padx=(8, 18))
-        ttk.Label(r, text='Cookies from browser').pack(side='left')
-        ttk.Combobox(r, textvariable=app.cookies_browser, values=BROWSERS, state='readonly', width=14).pack(
-            side='left', padx=(8, 0))
-
-        f = section('Notifications')
-        r = ttk.Frame(f)
-        r.pack(fill='x')
-        ttk.Checkbutton(r, text='Notify me when done', variable=app.notify_done).pack(side='left')
-        ttk.Checkbutton(r, text='with a sound', variable=app.notify_sound).pack(side='left', padx=(12, 0))
-        ttk.Checkbutton(r, text='Minimize to the tray', variable=app.tray_on_minimize).pack(side='left', padx=(12, 0))
-
-        ttk.Button(frm, text='Done', style='Accent.TButton', command=self._close).pack(anchor='e', pady=(16, 0))
-        if app.mode.get() != 'video':
-            self.chk_chapters.configure(state='disabled')
-        app._set_titlebar(self)
-        self.protocol('WM_DELETE_WINDOW', self._close)
-        self.update_idletasks()
-        self.minsize(self.winfo_reqwidth(), self.winfo_reqheight())
-        self.grab_set()
-
-    def _close(self):
-        self.app._save_settings()
-        self.destroy()
-
-
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -4947,6 +4863,8 @@ class App(tk.Tk):
         """Open at the last size used, or else big enough to show everything (as far as the screen allows)."""
         self.update_idletasks()
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        # never narrower than the Format / Options / Tools row, so nothing in it gets cut off
+        self.minsize(max(820, min(self._root_frame.winfo_reqwidth() + 20, sw - 40)), 420)
         geo = self.settings.get('_window') or ''
         m = re.match(r'^(\d+)x(\d+)\+(-?\d+)\+(-?\d+)$', geo)
         if m:
@@ -5058,12 +4976,11 @@ class App(tk.Tk):
         # Options
         opt = ttk.Frame(root)
         opt.pack(fill='x', pady=(8, 0))
-        opt.columnconfigure(0, weight=1)
         opt.columnconfigure(1, weight=1)
 
         # -- Format
         fmt = ttk.LabelFrame(opt, text='Format', padding=8)
-        fmt.grid(row=0, column=0, columnspan=2, sticky='nsew')
+        fmt.grid(row=0, column=0, sticky='nsew')
         self.mode = tk.StringVar()
         ttk.Radiobutton(fmt, text='Video', value='video', variable=self.mode, command=self._on_mode).grid(
             row=0, column=0, sticky='w')
@@ -5097,6 +5014,62 @@ class App(tk.Tk):
         self.ent_langs.pack(side='left', padx=4)
 
         self._make_option_vars()
+
+        # -- Options (beside Format, using the space to its right)
+        ext = ttk.LabelFrame(opt, text='Options', padding=8)
+        ext.grid(row=0, column=1, sticky='nsew', padx=(8, 0))
+        ext.columnconfigure(1, weight=1)
+        left = ttk.Frame(ext)
+        left.grid(row=0, column=0, sticky='nw')
+        right = ttk.Frame(ext)
+        right.grid(row=0, column=1, sticky='nw', padx=(16, 0))
+
+        ttk.Checkbutton(left, text='Embed thumbnail', variable=self.embed_thumb).pack(anchor='w')
+        ttk.Checkbutton(left, text='Embed metadata', variable=self.metadata).pack(anchor='w')
+        self.chk_chapters = ttk.Checkbutton(left, text='Embed chapters (video)', variable=self.chapters)
+        self.chk_chapters.pack(anchor='w')
+        ttk.Checkbutton(left, text='Remove sponsors (SponsorBlock)', variable=self.sponsorblock).pack(anchor='w')
+        ttk.Checkbutton(left, text='Skip files that already exist', variable=self.skip_existing).pack(anchor='w')
+        ttk.Checkbutton(left, text='Delete unfinished files on cancel', variable=self.clean_on_cancel).pack(
+            anchor='w')
+        ttk.Checkbutton(left, text='Go easy on YouTube', variable=self.go_easy_youtube).pack(anchor='w')
+        ttk.Checkbutton(left, text='Pick items when adding a playlist', variable=self.pick_playlist_items).pack(
+            anchor='w')
+
+        ttk.Label(right, text='At once').grid(row=0, column=0, sticky='w')
+        ttk.Spinbox(right, from_=1, to=10, textvariable=self.parallel, width=4, state='readonly', wrap=False).grid(
+            row=0, column=1, sticky='w', padx=(8, 0), pady=(0, 2))
+        ttk.Label(right, text='Speed limit').grid(row=1, column=0, sticky='w')
+        sl = ttk.Frame(right)
+        sl.grid(row=1, column=1, sticky='w', padx=(8, 0), pady=2)
+        ttk.Entry(sl, textvariable=self.rate_limit, width=7).pack(side='left')
+        ttk.Label(sl, text='e.g. 2M', style='Hint.TLabel').pack(side='left', padx=(6, 0))
+        ttk.Label(right, text='Playlist links').grid(row=2, column=0, sticky='w')
+        ttk.Combobox(right, textvariable=self.playlist, values=PLAYLIST_MODES, state='readonly', width=15).grid(
+            row=2, column=1, sticky='w', padx=(8, 0), pady=2)
+        ttk.Label(right, text='Cookies from').grid(row=3, column=0, sticky='w')
+        ttk.Combobox(right, textvariable=self.cookies_browser, values=BROWSERS, state='readonly', width=15).grid(
+            row=3, column=1, sticky='w', padx=(8, 0), pady=2)
+        nf = ttk.Frame(right)
+        nf.grid(row=4, column=0, columnspan=2, sticky='w', pady=(2, 0))
+        ttk.Checkbutton(nf, text='Only get new items', variable=self.only_new).pack(side='left')
+        ttk.Button(nf, text='Forget…', width=8, command=self._forget_history).pack(side='left', padx=(6, 0))
+        nt = ttk.Frame(right)
+        nt.grid(row=5, column=0, columnspan=2, sticky='w')
+        ttk.Checkbutton(nt, text='Notify when done', variable=self.notify_done).pack(side='left')
+        ttk.Checkbutton(nt, text='with sound', variable=self.notify_sound).pack(side='left', padx=(8, 0))
+        ttk.Checkbutton(right, text='Minimize to the tray', variable=self.tray_on_minimize).grid(
+            row=6, column=0, columnspan=2, sticky='w')
+
+        # -- Tools (moved up from the bottom button row)
+        tools = ttk.LabelFrame(opt, text='Tools', padding=8)
+        tools.grid(row=0, column=2, sticky='nsew', padx=(8, 0))
+        ttk.Button(tools, text='Library', command=self._open_library).pack(fill='x')
+        ttk.Button(tools, text='Convert…', command=self._open_convert).pack(fill='x', pady=(6, 0))
+        ttk.Button(tools, text='Updates', command=lambda: self._check_updates(quiet=False)).pack(fill='x', pady=(6, 0))
+        self.dark = tk.BooleanVar()
+        ttk.Checkbutton(tools, text='Dark mode', variable=self.dark, command=self._toggle_theme).pack(
+            side='bottom', anchor='w')
 
         # -- Output
         out = ttk.LabelFrame(root, text='Output', padding=8)
@@ -5164,14 +5137,8 @@ class App(tk.Tk):
         ttk.Button(bar, text='Clear list', command=self._clear_list).pack(side='left')
         self.btn_retry = ttk.Button(bar, text='↻  Retry failed', command=self._retry_failed, state='disabled')
         self.btn_retry.pack(side='left', padx=6)
-        self.dark = tk.BooleanVar()
-        ttk.Checkbutton(bar, text='Dark mode', variable=self.dark, command=self._toggle_theme).pack(side='right')
-        ttk.Button(bar, text='Updates', command=lambda: self._check_updates(quiet=False)).pack(side='right', padx=(0, 10))
-        ttk.Button(bar, text='Convert…', command=self._open_convert).pack(side='right', padx=(0, 6))
-        ttk.Button(bar, text='Library', command=self._open_library).pack(side='right', padx=(0, 6))
-        ttk.Button(bar, text='Settings', command=self._open_settings).pack(side='right', padx=(0, 6))
         self.status = tk.StringVar(value='Ready')
-        ttk.Label(bar, textvariable=self.status).pack(side='right', padx=(0, 16))
+        ttk.Label(bar, textvariable=self.status).pack(side='right')
 
         # -- Queue + log
         pane = ttk.PanedWindow(root, orient='vertical')
@@ -5311,11 +5278,8 @@ class App(tk.Tk):
             w.configure(state='readonly' if video else 'disabled')
         for w in (self.cb_afmt, self.cb_aq):
             w.configure(state='disabled' if video else 'readonly')
-        for w in (self.chk_subs, self.ent_langs):
+        for w in (self.chk_subs, self.ent_langs, self.chk_chapters):
             w.configure(state='normal' if video else 'disabled')
-        w = getattr(self, '_settings_win', None)
-        if w is not None and w.winfo_exists():
-            w.chk_chapters.configure(state='normal' if video else 'disabled')
         # show which folder this download will go to
         for mode, lbl in self.lbl_dirs.items():
             lbl.configure(style='Active.TLabel' if mode == self.mode.get() else 'TLabel')
@@ -5791,8 +5755,7 @@ class App(tk.Tk):
         self._convert_win = ConvertWindow(self, files)
 
     def _make_option_vars(self):
-        """The download options that live in the Settings dialog (kept on the app so build_args and saved
-        settings work whether or not the dialog has been opened)."""
+        """The download options shown in the Options box beside Format."""
         self.embed_thumb = tk.BooleanVar()
         self.metadata = tk.BooleanVar()
         self.chapters = tk.BooleanVar()
@@ -5809,14 +5772,6 @@ class App(tk.Tk):
         self.notify_done = tk.BooleanVar()
         self.notify_sound = tk.BooleanVar()
         self.tray_on_minimize = tk.BooleanVar()
-
-    def _open_settings(self):
-        w = getattr(self, '_settings_win', None)
-        if w is not None and w.winfo_exists():
-            w.deiconify()
-            w.lift()
-            return
-        self._settings_win = SettingsDialog(self)
 
     def _open_library(self):
         w = getattr(self, '_library_win', None)
