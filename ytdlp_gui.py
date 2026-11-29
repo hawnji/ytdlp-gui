@@ -4051,6 +4051,176 @@ def forget_in_history(archive_ids):
     return len(lines) - len(keep)
 
 
+class HistoryWindow(tk.Toplevel):
+    """What "Only get new items" remembers: tick items and forget them (so they download again), or forget all."""
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.app = app
+        p = app.palette
+        self.title('Remembered downloads')
+        self.configure(bg=p['bg'])
+        self.geometry(f'820x{min(520, self.winfo_screenheight() - 120)}')
+        self.minsize(560, 300)
+        outer = ttk.Frame(self, padding=10)
+        outer.pack(fill='both', expand=True)
+
+        top = ttk.Frame(outer)
+        top.pack(fill='x')
+        ttk.Label(top, text='Search').pack(side='left')
+        self.query = tk.StringVar()
+        ent = ttk.Entry(top, textvariable=self.query)
+        ent.pack(side='left', fill='x', expand=True, padx=(6, 0))
+        self.query.trace_add('write', lambda *_: self._fill())
+
+        bot = ttk.Frame(outer)
+        self.status = tk.StringVar()
+        ttk.Label(bot, textvariable=self.status).pack(side='left')
+        ttk.Button(bot, text='Close', command=self.destroy).pack(side='right')
+        ttk.Button(bot, text='Forget All', command=self._forget_all).pack(side='right', padx=6)
+        self.btn_sel = ttk.Button(bot, text='Forget Selected', style='Accent.TButton', command=self._forget_sel,
+                                  state='disabled')
+        self.btn_sel.pack(side='right')
+        self.btn_all = ttk.Button(bot, text='Check all', width=11, command=self._toggle_all)
+        self.btn_all.pack(side='right', padx=(0, 12))
+        ttk.Label(outer, style='Hint.TLabel',
+                  text='Click an item to tick it (Shift-click ticks everything in between) · forgotten items are '
+                       'downloaded again next time').pack(side='bottom', anchor='w', pady=(6, 0))
+        bot.pack(side='bottom', fill='x')
+
+        mid = ttk.Frame(outer)
+        mid.pack(fill='both', expand=True, pady=8)
+        self.tree = ttk.Treeview(mid, columns=('pick', 'title', 'site', 'when'), show='headings', selectmode='none')
+        self.tree.heading('pick', text='☐', command=self._toggle_all)
+        self.tree.column('pick', width=36, anchor='center', stretch=False)
+        for c, label, w, a in (('title', 'Title', 440, 'w'), ('site', 'Site', 110, 'w'),
+                               ('when', 'Downloaded', 130, 'w')):
+            self.tree.heading(c, text=label)
+            self.tree.column(c, width=w, anchor=a, stretch=(c == 'title'))
+        self.tree.tag_configure('checked', background=p['select'])
+        self.tree.tag_configure('unknown', foreground=p['muted'])
+        specs = [('pick', 36, 36, False), ('title', 440, 160, True), ('site', 110, 80, False),
+                 ('when', 130, 100, False)]
+        self.tree.bind('<Configure>', lambda e: fit_tree_columns(self.tree, specs), add='+')
+        sb = ttk.Scrollbar(mid, orient='vertical', command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        self.tree.pack(side='left', fill='both', expand=True)
+        sb.pack(side='right', fill='y')
+        self.tree.bind('<Button-1>', self._click)
+        self.tree.bind('<Shift-Button-1>', lambda e: self._click(e, shift=True))
+
+        self.checked, self._anchor = set(), None
+        self._load()
+        app._set_titlebar(self)
+        ent.focus_set()
+
+    def _load(self):
+        """Read the history file and put names to the ids, using the library where it knows them."""
+        try:
+            with open(ARCHIVE_PATH, encoding='utf-8') as f:
+                ids = [line.strip() for line in f if line.strip()]
+        except OSError:
+            ids = []
+        known = {}
+        for e in library_load():  # newest first, so the latest download of an item wins
+            a = (e.get('archive') or '').strip().lower()
+            if a and a not in known:
+                known[a] = e
+        self.items = []
+        seen = set()
+        for a in reversed(ids):  # newest first
+            if a.lower() in seen:
+                continue
+            seen.add(a.lower())
+            site, _, vid = a.partition(' ')
+            e = known.get(a.lower())
+            title = (e.get('title') if e else '') or ''
+            when = time.strftime('%Y-%m-%d %H:%M', time.localtime(e['t'])) if e and e.get('t') else ''
+            self.items.append({'archive': a, 'title': title or f'(name not known) {vid or a}',
+                               'site': (e.get('site') if e else '') or site.capitalize(), 'when': when,
+                               'unknown': not title})
+        self.checked = {i for i in self.checked if i < len(self.items)}
+        self._fill()
+
+    def _fill(self):
+        q = self.query.get().strip().lower()
+        self.tree.delete(*self.tree.get_children())
+        for i, it in enumerate(self.items):
+            if q and q not in f"{it['title']} {it['site']} {it['archive']}".lower():
+                continue
+            on = i in self.checked
+            self.tree.insert('', 'end', iid=str(i), values=('☑' if on else '☐', it['title'], it['site'], it['when']),
+                             tags=('checked',) if on else (('unknown',) if it['unknown'] else ()))
+        self._update_count()
+
+    def _set_checked(self, iid, on):
+        i = int(iid)
+        if on:
+            self.checked.add(i)
+        else:
+            self.checked.discard(i)
+        self.tree.set(iid, 'pick', '☑' if on else '☐')
+        self.tree.item(iid, tags=('checked',) if on else (('unknown',) if self.items[i]['unknown'] else ()))
+
+    def _click(self, e, shift=False):
+        if self.tree.identify_region(e.x, e.y) == 'heading':
+            return
+        iid = self.tree.identify_row(e.y)
+        if not iid:
+            return 'break'
+        if shift and self._anchor is not None and self.tree.exists(self._anchor):
+            rows = list(self.tree.get_children())
+            a, b = sorted((rows.index(self._anchor), rows.index(iid)))
+            on = int(self._anchor) in self.checked
+            for r in rows[a:b + 1]:
+                self._set_checked(r, on)
+        else:
+            self._set_checked(iid, int(iid) not in self.checked)
+            self._anchor = iid
+        self._update_count()
+        return 'break'
+
+    def _toggle_all(self):
+        rows = self.tree.get_children()
+        on = any(int(r) not in self.checked for r in rows)
+        for r in rows:
+            self._set_checked(r, on)
+        self._update_count()
+
+    def _update_count(self):
+        n = len(self.checked)
+        rows = self.tree.get_children()
+        self.btn_sel.configure(state='normal' if n else 'disabled',
+                               text=f'Forget Selected ({n})' if n else 'Forget Selected')
+        everything = bool(rows) and all(int(r) in self.checked for r in rows)
+        self.btn_all.configure(text='Uncheck all' if everything else 'Check all')
+        self.tree.heading('pick', text='☑' if everything else '☐')
+        total = len(self.items)
+        self.status.set(f'{total} item(s) remembered' if total else 'Nothing remembered yet.')
+
+    def _forget_sel(self):
+        ids = [self.items[i]['archive'] for i in self.checked]
+        n = forget_in_history(ids)
+        self.app._log(f'Forgot {n} item(s) from the download history.')
+        self.checked = set()
+        self._load()
+
+    def _forget_all(self):
+        if not self.items:
+            return
+        if not messagebox.askyesno(APP_NAME, f'Forget all {len(self.items)} remembered item(s)?\n\n'
+                                   'Next time, everything will be downloaded again '
+                                   '(files already in the folder are still skipped).', parent=self):
+            return
+        try:
+            os.remove(ARCHIVE_PATH)
+            self.app._log(f'Download history cleared ({len(self.items)} items).')
+        except OSError as e:
+            messagebox.showerror(APP_NAME, f'Could not clear the history:\n{e}', parent=self)
+        self.checked = set()
+        self._load()
+
+
 class LibraryWindow(tk.Toplevel):
     """Everything Grabbit has downloaded: search it, open files, find them, or download them again."""
     COLS = (('when', 'Downloaded', 130, 'w'), ('title', 'Title', 420, 'w'), ('site', 'Site', 110, 'w'),
@@ -4976,6 +5146,7 @@ class App(tk.Tk):
         # Options
         opt = ttk.Frame(root)
         opt.pack(fill='x', pady=(8, 0))
+        opt.columnconfigure(0, weight=1)
         opt.columnconfigure(1, weight=1)
 
         # -- Format
@@ -5004,16 +5175,23 @@ class App(tk.Tk):
         self.cb_aq = ttk.Combobox(fmt, textvariable=self.audio_quality, values=AUDIO_QUALITIES, state='readonly', width=14)
         self.cb_aq.grid(row=4, column=1, sticky='w', pady=2)
 
+        self._make_option_vars()
+        ef = ttk.Frame(fmt)
+        ef.grid(row=5, column=0, columnspan=2, sticky='w', pady=(4, 0))
+        ttk.Checkbutton(ef, text='Embed thumbnail', variable=self.embed_thumb).pack(side='left')
+        ttk.Checkbutton(ef, text='Embed metadata', variable=self.metadata).pack(side='left', padx=(16, 0))
+        self.chk_chapters = ttk.Checkbutton(fmt, text='Embed chapters (video)', variable=self.chapters)
+        self.chk_chapters.grid(row=6, column=0, columnspan=2, sticky='w', pady=(2, 0))
+
         self.subs = tk.BooleanVar()
         self.sub_langs = tk.StringVar()
         sf = ttk.Frame(fmt)
-        sf.grid(row=5, column=0, columnspan=2, sticky='w', pady=(4, 0))
+        sf.grid(row=7, column=0, columnspan=2, sticky='w', pady=(2, 0))
         self.chk_subs = ttk.Checkbutton(sf, text='Embed subtitles, languages:', variable=self.subs)
         self.chk_subs.pack(side='left')
         self.ent_langs = ttk.Entry(sf, textvariable=self.sub_langs, width=10)
         self.ent_langs.pack(side='left', padx=4)
 
-        self._make_option_vars()
 
         # -- Options (beside Format, using the space to its right)
         ext = ttk.LabelFrame(opt, text='Options', padding=8)
@@ -5024,10 +5202,6 @@ class App(tk.Tk):
         right = ttk.Frame(ext)
         right.grid(row=0, column=1, sticky='nw', padx=(16, 0))
 
-        ttk.Checkbutton(left, text='Embed thumbnail', variable=self.embed_thumb).pack(anchor='w')
-        ttk.Checkbutton(left, text='Embed metadata', variable=self.metadata).pack(anchor='w')
-        self.chk_chapters = ttk.Checkbutton(left, text='Embed chapters (video)', variable=self.chapters)
-        self.chk_chapters.pack(anchor='w')
         ttk.Checkbutton(left, text='Remove sponsors (SponsorBlock)', variable=self.sponsorblock).pack(anchor='w')
         ttk.Checkbutton(left, text='Skip files that already exist', variable=self.skip_existing).pack(anchor='w')
         ttk.Checkbutton(left, text='Delete unfinished files on cancel', variable=self.clean_on_cancel).pack(
@@ -5035,8 +5209,9 @@ class App(tk.Tk):
         ttk.Checkbutton(left, text='Go easy on YouTube', variable=self.go_easy_youtube).pack(anchor='w')
         ttk.Checkbutton(left, text='Pick items when adding a playlist', variable=self.pick_playlist_items).pack(
             anchor='w')
+        ttk.Checkbutton(left, text='Minimize to the tray', variable=self.tray_on_minimize).pack(anchor='w')
 
-        ttk.Label(right, text='At once').grid(row=0, column=0, sticky='w')
+        ttk.Label(right, text='Concurrent Download Limit').grid(row=0, column=0, sticky='w')
         ttk.Spinbox(right, from_=1, to=10, textvariable=self.parallel, width=4, state='readonly', wrap=False).grid(
             row=0, column=1, sticky='w', padx=(8, 0), pady=(0, 2))
         ttk.Label(right, text='Speed limit').grid(row=1, column=0, sticky='w')
@@ -5058,8 +5233,6 @@ class App(tk.Tk):
         nt.grid(row=5, column=0, columnspan=2, sticky='w')
         ttk.Checkbutton(nt, text='Notify when done', variable=self.notify_done).pack(side='left')
         ttk.Checkbutton(nt, text='with sound', variable=self.notify_sound).pack(side='left', padx=(8, 0))
-        ttk.Checkbutton(right, text='Minimize to the tray', variable=self.tray_on_minimize).grid(
-            row=6, column=0, columnspan=2, sticky='w')
 
         # -- Tools (moved up from the bottom button row)
         tools = ttk.LabelFrame(opt, text='Tools', padding=8)
@@ -5485,22 +5658,13 @@ class App(tk.Tk):
         self._start(jobs)
 
     def _forget_history(self):
-        try:
-            with open(ARCHIVE_PATH, encoding='utf-8') as f:
-                n = sum(1 for line in f if line.strip())
-        except OSError:
-            n = 0
-        if not n:
-            messagebox.showinfo(APP_NAME, 'The download history is already empty.', parent=self)
+        w = getattr(self, '_history_win', None)
+        if w is not None and w.winfo_exists():
+            w.deiconify()
+            w.lift()
+            w._load()
             return
-        if messagebox.askyesno(APP_NAME, f'The app remembers {n} downloaded item(s).\n\n'
-                               'Forget them all? Next time, everything will be downloaded again '
-                               '(files already in the folder are still skipped).', parent=self):
-            try:
-                os.remove(ARCHIVE_PATH)
-                self._log(f'Download history cleared ({n} items).')
-            except OSError as e:
-                messagebox.showerror(APP_NAME, f'Could not clear the history:\n{e}', parent=self)
+        self._history_win = HistoryWindow(self)
 
     def _failed_rows(self):
         """Rows that failed (not ones you cancelled yourself)."""
