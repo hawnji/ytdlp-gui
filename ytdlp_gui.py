@@ -1171,7 +1171,7 @@ class TreeProgressBars:
                 self._hide(iid)
             for iid, (box, text) in want.items():
                 tags = self.tree.item(iid, 'tags') or ()
-                self._draw(iid, box, text, p, iid in sel, any(t in ('err', 'skip') for t in tags))
+                self._draw(iid, box, text, p, iid in sel, any(t in ('err', 'skip') for t in tags), 'done' in tags)
         except tk.TclError:
             pass
 
@@ -1184,14 +1184,16 @@ class TreeProgressBars:
             f = self._fonts[font] = tkfont.Font(root=self.tree, font=font)
         return f.measure(text)
 
-    def _draw(self, iid, box, text, p, selected, faded):
+    def _draw(self, iid, box, text, p, selected, faded, done=False):
         x, y, w, h = (int(v) for v in box)
         live = text.startswith('● LIVE')
         m = None if live else _PCT_RE.search(text)
         frac = 1.0 if live else min(1.0, max(0.0, float(m.group(1)) / 100)) if m else 0.0
         label = m.group(0).replace(' ', '') if m else text  # "…" while the size is still unknown, or "Waiting"
-        bx, by = self.PAD_X, self.PAD_Y
-        bw, bh = max(1, w - 2 * bx), max(1, h - 2 * by)
+        bx = self.PAD_X
+        bh = max(1, min(h - 2 * self.PAD_Y, 22))  # a slim bar, centred in tall rows
+        by = max(0, (h - bh) // 2)
+        bw = max(1, w - 2 * bx)
         fw = int(round(bw * frac))
         font = ('Segoe UI', 8, 'bold')
         if live:  # "● LIVE 1:02:03" in a narrow column: drop the dot, then the word, so the time always shows
@@ -1199,9 +1201,9 @@ class TreeProgressBars:
                 if self._text_width(cand, font) <= bw - 4:
                     break
             label = cand
-        row_bg = p['select'] if selected else p['field']
-        fill = p['disabled'] if faded else LIVE_RED if live else p['accent']
-        on_fill = p['fg'] if faded else '#ffffff' if live else p['on_accent']
+        row_bg = p['select'] if selected else p.get('list_bg', p['field'])
+        fill = p['disabled'] if faded else LIVE_RED if live else p['ok'] if done else p['accent']
+        on_fill = p['fg'] if faded else '#ffffff' if live or done else p['on_accent']
         sig = (x, y, w, h, label, fw, row_bg, fill, on_fill, p['hover'], p['fg'])
         if iid not in self.shown:
             self.shown[iid] = self._make()
@@ -1451,22 +1453,29 @@ DEFAULTS = {
     'dark': True,
 }
 
-# Colours matched to Claude's dark and light themes
+# Colours: a light main area beside a navy settings sidebar, or graphite greys with an orange accent in dark mode.
+# The side_* colours are for the settings sidebar on the left.
 PALETTES = {
     'dark': {
-        'bg': '#262624', 'surface': '#30302e', 'hover': '#3a3a37', 'field': '#1f1e1d',
-        'border': '#3e3e38', 'fg': '#ece9e0', 'muted': '#a3a198', 'disabled': '#6b6a64',
-        'accent': '#d97757', 'accent_hover': '#c6613f', 'on_accent': '#1f1e1d',
-        'accent_text': '#d97757',  # accent used as text colour (4.9:1 on bg)
-        'select': '#57392c', 'ok': '#7fbf7f', 'err': '#ff8a7a', 'warn': '#e3b341',
+        'bg': '#1a1b1d', 'surface': '#222427', 'hover': '#2e3034', 'field': '#1d1e21',
+        'border': '#36393e', 'fg': '#ececee', 'muted': '#989da5', 'disabled': '#62666d',
+        'accent': '#f28c28', 'accent_hover': '#db7612', 'on_accent': '#1d1206',  # 8.9:1
+        'accent_text': '#f28c28',  # accent used as text colour (7.4:1 on bg)
+        'select': '#3b2d20', 'ok': '#47be88', 'err': '#ff8a7a', 'warn': '#e3b341',
+        'side_bg': '#26282c', 'side_field': '#303338', 'side_hover': '#3a3d42', 'side_border': '#3f4248',
+        'side_fg': '#ececee', 'side_muted': '#a2a7af', 'side_accent': '#f28c28', 'side_on_accent': '#1d1206',
+        'chip_on': '#4a3520',
     },
     'light': {
-        'bg': '#f5f4ee', 'surface': '#ffffff', 'hover': '#ebe9e1', 'field': '#ffffff',
-        'border': '#d6d3c7', 'fg': '#1f1e1d', 'muted': '#6b6a64', 'disabled': '#a3a198',
+        'bg': '#f3f5f8', 'surface': '#ffffff', 'hover': '#e8edf3', 'field': '#ffffff',
+        'border': '#d6dde6', 'fg': '#152233', 'muted': '#5f6e82', 'disabled': '#a3adba',
         # Blue accent in light mode: orange reads poorly on the pale background
         'accent': '#0a66c2', 'accent_hover': '#0550ae', 'on_accent': '#ffffff',  # white on accent 5.7:1
         'accent_text': '#0a66c2',  # 5.2:1 on bg, 5.7:1 on white (WCAG AA)
-        'select': '#cfe2fb', 'ok': '#1a7f37', 'err': '#cf222e', 'warn': '#9a6700',
+        'select': '#dbe8f7', 'ok': '#1a7f37', 'err': '#cf222e', 'warn': '#9a6700',
+        'side_bg': '#0f2740', 'side_field': '#173656', 'side_hover': '#1f4268', 'side_border': '#2a4d72',
+        'side_fg': '#e8eff7', 'side_muted': '#9fb3c9', 'side_accent': '#4c9deb', 'side_on_accent': '#08192b',
+        'chip_on': '#1d4a78',
     },
 }
 
@@ -1994,6 +2003,7 @@ class Worker(threading.Thread):
                 'speed': speed,
                 'stopping': key in self._live_stopping,
                 'pct': None, 'eta': '', 'fragment': (None, None), 'format_id': info.get('format_id'),
+                'thumb': info.get('thumbnail') or _pick_thumb(info.get('thumbnails')),
             }))
             return
         with self._lock:
@@ -2011,6 +2021,7 @@ class Worker(threading.Thread):
             'eta': eta,
             'fragment': (d.get('fragment_index'), d.get('fragment_count')),
             'format_id': info.get('format_id'),
+            'thumb': info.get('thumbnail') or _pick_thumb(info.get('thumbnails')),
         }))
 
     def _pp_hook(self, d):
@@ -2289,7 +2300,9 @@ class Worker(threading.Thread):
                                 for entry, ex in entries:
                                     if entry.get('id'):
                                         self.q.put(('queued', {'key': entry['id'], 'url': entry.get('url'),
-                                                               'title': entry.get('title') or entry.get('url')}))
+                                                               'title': entry.get('title') or entry.get('url'),
+                                                               'thumb': entry.get('thumbnail')
+                                                               or _pick_thumb(entry.get('thumbnails'))}))
                                     self._root[id(entry)] = item
                                     jobs.put((entry_kind, entry, ex))
                                 add_total(len(entries) - 1)  # the playlist itself was a placeholder
@@ -5374,6 +5387,137 @@ def play_done_sound():
             pass
 
 
+def _icon_png(name, color, size=18):
+    """A small line icon (as PNG bytes) for the toolbar buttons, drawn in `color`. None without Pillow."""
+    try:
+        from PIL import Image, ImageDraw
+    except ImportError:
+        return None
+    import io
+    k = size * 4 / 24  # drawn 4x larger on a 24-unit grid, then scaled down smoothly
+    im = Image.new('RGBA', (size * 4, size * 4), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im)
+    w = max(1, round(1.9 * k))
+
+    def P(*pts):
+        return [(x * k, y * k) for x, y in pts]
+
+    def line(*pts):
+        d.line(P(*pts), fill=color, width=w, joint='curve')
+        for x, y in P(pts[0], pts[-1]):  # round the ends
+            d.ellipse((x - w / 2, y - w / 2, x + w / 2, y + w / 2), fill=color)
+    if name == 'library':
+        d.rounded_rectangle(P((4, 4), (20, 20)), radius=3 * k, outline=color, width=w)
+        line((4, 10), (20, 10))
+        line((10, 10), (10, 20))
+    elif name == 'convert':
+        line((4, 8), (17, 8))
+        line((13.5, 4.5), (17, 8), (13.5, 11.5))
+        line((20, 16), (7, 16))
+        line((10.5, 12.5), (7, 16), (10.5, 19.5))
+    elif name == 'updates':
+        d.arc(P((3, 3), (21, 21)), start=0, end=270, fill=color, width=w)
+        line((21, 3), (21, 9), (15, 9))
+    elif name == 'moon':
+        d.ellipse(P((3.5, 3.5), (20.5, 20.5)), fill=color)
+        d.ellipse(P((9, 0), (25, 16)), fill=(0, 0, 0, 0))
+    elif name == 'sun':
+        d.ellipse(P((8, 8), (16, 16)), outline=color, width=w)
+        for a, b in (((12, 1.5), (12, 4)), ((12, 20), (12, 22.5)), ((1.5, 12), (4, 12)), ((20, 12), (22.5, 12)),
+                     ((4.6, 4.6), (6.3, 6.3)), ((17.7, 17.7), (19.4, 19.4)), ((4.6, 19.4), (6.3, 17.7)),
+                     ((17.7, 6.3), (19.4, 4.6))):
+            line(a, b)
+    elif name == 'folder':
+        line((3, 6), (9, 6), (11, 8.5), (21, 8.5), (21, 19), (3, 19), (3, 6))
+    elif name == 'open':
+        line((14, 4), (20, 4), (20, 10))
+        line((20, 4), (11, 13))
+        line((18, 14), (18, 19), (5, 19), (5, 6), (10, 6))
+    elif name == 'search':
+        d.ellipse(P((4, 4), (17, 17)), outline=color, width=w)
+        line((15.5, 15.5), (20.5, 20.5))
+    elif name == 'download':
+        line((12, 3.5), (12, 15))
+        line((7, 10), (12, 15), (17, 10))
+        line((5, 20), (19, 20))
+    elif name == 'stop':
+        d.rounded_rectangle(P((6, 6), (18, 18)), radius=2 * k, outline=color, width=w)
+    elif name == 'retry':
+        d.arc(P((3.5, 3.5), (20.5, 20.5)), start=0, end=270, fill=color, width=w)
+        line((20.5, 3), (20.5, 9), (14.5, 9))
+    im = im.resize((size, size), Image.LANCZOS)
+    out = io.BytesIO()
+    im.save(out, 'PNG')
+    return out.getvalue()
+
+
+def _switch_png(on, track, knob='#ffffff', w=32, h=18):
+    """An on/off switch (as PNG bytes) for the settings sidebar. None without Pillow."""
+    try:
+        from PIL import Image, ImageDraw
+    except ImportError:
+        return None
+    import io
+    k = 4
+    im = Image.new('RGBA', (w * k, h * k), (0, 0, 0, 0))
+    d = ImageDraw.Draw(im)
+    d.rounded_rectangle((0, 0, w * k - 1, h * k - 1), radius=h * k / 2, fill=track)
+    r = (h - 4) * k / 2
+    cx = (w - h / 2) * k if on else h / 2 * k
+    d.ellipse((cx - r, h * k / 2 - r, cx + r, h * k / 2 + r), fill=knob)
+    im = im.resize((w, h), Image.LANCZOS)
+    out = io.BytesIO()
+    im.save(out, 'PNG')
+    return out.getvalue()
+
+
+def _png_image(data, master=None):
+    import base64
+    return tk.PhotoImage(master=master, data=base64.b64encode(data).decode('ascii'))
+
+
+class Tip:
+    """A small tooltip that shows `text` when the pointer rests on `widget`."""
+
+    def __init__(self, widget, text):
+        self.widget, self.text, self.win, self.job = widget, text, None, None
+        widget.bind('<Enter>', self._enter, add='+')
+        widget.bind('<Leave>', self._leave, add='+')
+        widget.bind('<ButtonPress>', self._leave, add='+')
+
+    def _enter(self, _e):
+        self._leave()
+        self.job = self.widget.after(450, self._show)
+
+    def _show(self):
+        self.job = None
+        try:
+            x = self.widget.winfo_rootx() + 4
+            y = self.widget.winfo_rooty() + self.widget.winfo_height() + 4
+            self.win = tw = tk.Toplevel(self.widget)
+            tw.wm_overrideredirect(True)
+            tw.wm_geometry(f'+{x}+{y}')
+            tk.Label(tw, text=self.text, bg='#2b2d31', fg='#f2f2f2', padx=8, pady=4, justify='left',
+                     wraplength=320, font=('Segoe UI', 9)).pack()
+        except tk.TclError:
+            self.win = None
+
+    def _leave(self, _e=None):
+        if self.job:
+            self.widget.after_cancel(self.job)
+            self.job = None
+        if self.win is not None:
+            try:
+                self.win.destroy()
+            except tk.TclError:
+                pass
+            self.win = None
+
+
+SIDEBAR_WIDTH = 430
+THUMB_W, THUMB_H = 64, 36
+
+
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
@@ -5449,9 +5593,41 @@ class App(tk.Tk):
     def _style(self):
         st = ttk.Style(self)
         st.theme_use('clam')  # the only built-in theme that can be fully recoloured
-        st.configure('Accent.TButton', font=('Segoe UI', 10, 'bold'), padding=(14, 6))
+        st.configure('Accent.TButton', font=('Segoe UI', 10, 'bold'), padding=(16, 6))
         st.configure('Treeview', rowheight=24)
+        st.configure('Queue.Treeview', rowheight=max(40, THUMB_H + 8), font=('Segoe UI', 10))
         st.configure('Head.TLabel', font=('Segoe UI', 10, 'bold'))
+        # how much bigger than 96 dpi the screen is (Windows display scaling), for sizes given in pixels
+        try:
+            self._ui_scale = max(1.0, float(self.tk.call('tk', 'scaling')) / (96 / 72))
+        except (tk.TclError, ValueError):
+            self._ui_scale = 1.0
+        # on/off switches in the sidebar (images recoloured with the theme); plain checkboxes without Pillow
+        self._switch_imgs = None
+        if _switch_png(True, '#000000'):
+            sw, sh = round(32 * self._ui_scale), round(18 * self._ui_scale)
+            self._switch_imgs = {k: tk.PhotoImage(master=self, width=sw, height=sh)
+                                 for k in ('off', 'on', 'off_dis', 'on_dis')}
+            try:
+                st.element_create('Switch.indicator', 'image', self._switch_imgs['off'],
+                                  ('disabled', 'selected', self._switch_imgs['on_dis']),
+                                  ('disabled', self._switch_imgs['off_dis']),
+                                  ('selected', self._switch_imgs['on']), padding=0, sticky='')
+                st.layout('Switch.TCheckbutton', [('Checkbutton.padding', {'sticky': 'nswe', 'children': [
+                    ('Switch.indicator', {'side': 'right', 'sticky': ''}),
+                    ('Checkbutton.focus', {'side': 'left', 'sticky': 'w', 'children': [
+                        ('Checkbutton.label', {'sticky': 'nswe'})]})]})])
+            except tk.TclError:
+                self._switch_imgs = None
+        self._icons = {}
+
+    def _icon(self, name, color):
+        """A line icon as a Tk image (cached per colour), or None without Pillow."""
+        key = (name, color)
+        if key not in self._icons:
+            data = _icon_png(name, color, round(18 * self._ui_scale))
+            self._icons[key] = _png_image(data, self) if data else None
+        return self._icons[key]
 
     def _apply_theme(self):
         p = self.palette = PALETTES['dark' if self.dark.get() else 'light']
@@ -5465,6 +5641,7 @@ class App(tk.Tk):
         st.configure('TFrame', background=p['bg'])
         st.configure('TLabel', background=p['bg'], foreground=p['fg'])
         st.configure('Head.TLabel', background=p['bg'], foreground=p['fg'])
+        st.configure('Title.TLabel', background=p['bg'], foreground=p['fg'], font=('Segoe UI', 15, 'bold'))
         st.configure('Active.TLabel', background=p['bg'], foreground=p['accent_text'])
         st.configure('Bad.TLabel', background=p['bg'], foreground=p['err'])
         st.configure('Hint.TLabel', background=p['bg'], foreground=p['muted'])
@@ -5474,6 +5651,8 @@ class App(tk.Tk):
                      lightcolor=p['surface'], darkcolor=p['surface'], padding=(10, 4))
         st.map('TButton', background=[('disabled', p['bg']), ('pressed', p['hover']), ('active', p['hover'])],
                lightcolor=[('active', p['hover'])], darkcolor=[('active', p['hover'])])
+        st.configure('Danger.TButton', foreground=p['err'])
+        st.map('Danger.TButton', foreground=[('disabled', p['disabled'])])
         st.configure('Accent.TButton', background=p['accent'], foreground=p['on_accent'],
                      bordercolor=p['accent'], lightcolor=p['accent'], darkcolor=p['accent'])
         st.map('Accent.TButton',
@@ -5494,6 +5673,49 @@ class App(tk.Tk):
                          lowerbordercolor=p['border'])
             st.map(w, background=[('active', p['bg'])],
                    indicatorbackground=[('disabled', p['bg']), ('pressed', p['hover']), ('selected', p['field'])])
+        # the links card in the main area
+        st.configure('Card.TFrame', background=p['surface'])
+        st.configure('Card.TLabel', background=p['surface'], foreground=p['fg'])
+        st.configure('CardHint.TLabel', background=p['surface'], foreground=p['muted'])
+        st.configure('CardActive.TLabel', background=p['surface'], foreground=p['accent_text'])
+        st.configure('Card.TCheckbutton', background=p['surface'], indicatorbackground=p['field'])
+        st.map('Card.TCheckbutton', background=[('active', p['surface'])])
+        # the settings sidebar
+        sb, sf, sfg, smu, sbo = p['side_bg'], p['side_field'], p['side_fg'], p['side_muted'], p['side_border']
+        st.configure('Side.TFrame', background=sb)
+        st.configure('Side.TLabel', background=sb, foreground=sfg)
+        st.configure('SideHead.TLabel', background=sb, foreground=smu, font=('Segoe UI', 9, 'bold'))
+        st.configure('SideHint.TLabel', background=sb, foreground=smu)
+        st.configure('SideActive.TLabel', background=sb, foreground=p['side_accent'], font=('Segoe UI', 9, 'bold'))
+        st.configure('SideBad.TLabel', background=sb, foreground=p['err'])
+        st.configure('Brand.TLabel', background=sb, foreground=sfg, font=('Segoe UI', 15, 'bold'))
+        st.configure('Side.TSeparator', background=sbo)
+        st.configure('Side.TButton', background=sf, foreground=sfg, bordercolor=sbo, lightcolor=sf, darkcolor=sf,
+                     padding=(10, 3))
+        st.map('Side.TButton', background=[('disabled', sb), ('pressed', p['side_hover']), ('active', p['side_hover'])],
+               foreground=[('disabled', smu)],
+               lightcolor=[('active', p['side_hover'])], darkcolor=[('active', p['side_hover'])])
+        st.configure('Icon.Side.TButton', padding=(6, 5))
+        for w in ('Side.TEntry', 'Side.TCombobox', 'Side.TSpinbox'):
+            st.configure(w, fieldbackground=sf, foreground=sfg, bordercolor=sbo, lightcolor=sf, darkcolor=sf,
+                         background=sf, arrowcolor=smu, insertcolor=sfg, selectbackground=p['side_accent'],
+                         selectforeground=p['side_on_accent'])
+            st.map(w, fieldbackground=[('disabled', sb), ('readonly', sf)], foreground=[('disabled', smu)],
+                   bordercolor=[('focus', p['side_accent'])], lightcolor=[('focus', p['side_accent'])],
+                   selectbackground=[('readonly', sf)], selectforeground=[('readonly', sfg)],
+                   background=[('active', p['side_hover'])], arrowcolor=[('disabled', sbo)])
+        for w in ('Side.TCheckbutton', 'Switch.TCheckbutton'):
+            st.configure(w, background=sb, foreground=sfg, indicatorbackground=sf,
+                         indicatorforeground=p['side_accent'], upperbordercolor=sbo, lowerbordercolor=sbo,
+                         focuscolor=sb, padding=(0, 2))
+            st.map(w, background=[('active', sb)], foreground=[('disabled', smu)],
+                   indicatorbackground=[('disabled', sb), ('pressed', p['side_hover']), ('selected', sf)])
+        if self._switch_imgs:
+            for key, (on, track) in {'off': (False, sbo), 'on': (True, p['side_accent']),
+                                     'off_dis': (False, sf), 'on_dis': (True, sbo)}.items():
+                img = self._switch_imgs[key]
+                img.configure(data=__import__('base64').b64encode(
+                    _switch_png(on, track, '#ffffff', img.width(), img.height())).decode('ascii'))
         st.configure('Treeview', background=p['field'], fieldbackground=p['field'], foreground=p['fg'],
                      bordercolor=p['border'], lightcolor=p['field'], darkcolor=p['field'])
         st.map('Treeview', background=[('selected', p['select'])], foreground=[('selected', p['fg'])])
@@ -5501,20 +5723,29 @@ class App(tk.Tk):
                      bordercolor=p['border'], lightcolor=p['surface'], darkcolor=p['surface'],
                      font=('Segoe UI', 9, 'bold'))
         st.map('Treeview.Heading', background=[('active', p['hover'])])
+        st.configure('Queue.Treeview', background=p['surface'], fieldbackground=p['surface'],
+                     lightcolor=p['surface'], darkcolor=p['surface'])
+        st.map('Queue.Treeview', background=[('selected', p['select'])], foreground=[('selected', p['fg'])])
+        st.configure('Queue.Treeview.Heading', background=p['surface'], foreground=p['muted'],
+                     bordercolor=p['border'], lightcolor=p['surface'], darkcolor=p['surface'],
+                     font=('Segoe UI', 9, 'bold'), padding=(6, 6))
+        st.map('Queue.Treeview.Heading', background=[('active', p['hover'])])
         st.configure('Seek.Horizontal.TScale', background=p['accent'], troughcolor=p['field'],
                      bordercolor=p['border'], lightcolor=p['accent'], darkcolor=p['accent'])
         st.map('Seek.Horizontal.TScale', background=[('active', p['accent_hover'])])
-        st.configure('TProgressbar', background=p['accent'], troughcolor=p['field'],
-                     bordercolor=p['border'], lightcolor=p['accent'], darkcolor=p['accent'])
+        st.configure('TProgressbar', background=p['accent'], troughcolor=p['hover'],
+                     bordercolor=p['bg'], lightcolor=p['accent'], darkcolor=p['accent'])
         st.configure('TScrollbar', background=p['surface'], troughcolor=p['bg'], bordercolor=p['bg'],
                      arrowcolor=p['muted'], lightcolor=p['surface'], darkcolor=p['surface'])
         st.map('TScrollbar', background=[('active', p['hover'])])
+        st.configure('Side.Vertical.TScrollbar', background=sf, troughcolor=sb, bordercolor=sb, arrowcolor=smu,
+                     lightcolor=sf, darkcolor=sf)
         st.configure('TPanedwindow', background=p['bg'])
-        st.configure('Sash', sashthickness=6, gripcount=0, background=p['bg'])
+        st.configure('Sash', sashthickness=8, gripcount=0, background=p['bg'])
 
         self.configure(bg=p['bg'])
         if getattr(self, '_canvas', None) is not None:
-            self._canvas.configure(background=p['bg'])
+            self._canvas.configure(background=p['side_bg'])
         # Combobox drop-down lists are plain Tk listboxes
         for opt, val in (('background', p['field']), ('foreground', p['fg']),
                          ('selectBackground', p['accent']), ('selectForeground', p['on_accent'])):
@@ -5526,27 +5757,71 @@ class App(tk.Tk):
                              '-selectbackground', p['accent'], '-selectforeground', p['on_accent'])
             except tk.TclError:
                 pass
-        for t in (self.url_text, self.log):
-            t.configure(background=p['field'], foreground=p['fg'], insertbackground=p['fg'],
-                        selectbackground=p['select'], selectforeground=p['fg'],
-                        highlightthickness=1, highlightbackground=p['border'],
-                        highlightcolor=p['accent'], relief='flat', borderwidth=4)
+        self.url_text.configure(background=p['surface'], foreground=p['fg'], insertbackground=p['fg'],
+                                selectbackground=p['select'], selectforeground=p['fg'],
+                                highlightthickness=0, relief='flat', borderwidth=2)
+        self._links_card.configure(background=p['surface'], highlightbackground=p['accent'],
+                                   highlightcolor=p['accent'])
+        self._list_card.configure(background=p['border'])
+        self.log.configure(background=p['field'], foreground=p['fg'], insertbackground=p['fg'],
+                           selectbackground=p['select'], selectforeground=p['fg'],
+                           highlightthickness=1, highlightbackground=p['border'],
+                           highlightcolor=p['accent'], relief='flat', borderwidth=4)
         self.log.tag_configure('warn', foreground=p['warn'])
         self.log.tag_configure('err', foreground=p['err'])
-        self.tree.tag_configure('done', foreground=p['ok'])
+        self.tree.tag_configure('done', foreground=p['fg'])
         self.tree.tag_configure('skip', foreground=p['muted'])
         self.tree.tag_configure('err', foreground=p['err'])
+        # icons in the current colours
+        for btn, name, where in self._icon_buttons:
+            img = self._icon(name, p['side_fg'] if where == 'side' else p['on_accent'] if where == 'accent'
+                             else p['muted'] if where == 'muted' else p['fg'])
+            if img is not None:
+                btn.configure(image=img)
+        img = self._icon('sun' if self.dark.get() else 'moon', p['side_fg'])
+        if img is not None:
+            self.btn_theme.configure(image=img)
+        self._paint_choices()
+        if self._thumb_blank is not None:
+            self._thumb_blank.put(p['hover'], to=(0, 0, THUMB_W, THUMB_H))
         if getattr(self, '_banner_info', None) and self.banner.winfo_manager():
             self._show_update_banner(self._banner_info)  # plain Tk widgets, so rebuild them in the new colours
+        self.bars.schedule()
         self._set_titlebar(self)
 
+    def _paint_choices(self):
+        """Colour the Video / Audio only switch and the Embed chips (plain Tk buttons) for their state."""
+        p = getattr(self, 'palette', None)
+        if not p or not getattr(self, '_seg_buttons', None):
+            return
+        self._seg_frame.configure(background=p['side_bg'])
+        self._chip_frame.configure(background=p['side_bg'])
+        for value, b in self._seg_buttons.items():
+            on = self.mode.get() == value
+            b.configure(background=p['side_accent'] if on else p['side_field'],
+                        selectcolor=p['side_accent'],
+                        foreground=p['side_on_accent'] if on else p['side_muted'],
+                        activebackground=p['side_accent'] if on else p['side_hover'],
+                        activeforeground=p['side_on_accent'] if on else p['side_fg'])
+        for var, b in self._chips:
+            on = bool(var.get())
+            b.configure(background=p['chip_on'] if on else p['side_bg'], selectcolor=p['chip_on'],
+                        foreground=p['side_fg'] if on else p['side_muted'],
+                        activebackground=p['side_hover'], activeforeground=p['side_fg'],
+                        disabledforeground=p['side_border'],
+                        highlightbackground=p['side_accent'] if on else p['side_border'],
+                        highlightcolor=p['side_accent'] if on else p['side_border'])
+
     def _relayout(self):
-        """Fit the content to the window: stretch it when there's room, scroll it when there isn't."""
+        """Fit the settings sidebar to the window: stretch it when there's room, scroll it when there isn't."""
         c = self._canvas
-        w, h = c.winfo_width(), c.winfo_height()
-        if w < 50 or h < 50:
+        h = c.winfo_height()
+        if h < 50:
             return
         need = self._root_frame.winfo_reqheight()
+        w = max(round(SIDEBAR_WIDTH * self._ui_scale), self._root_frame.winfo_reqwidth())
+        if int(c.cget('width')) != w:
+            c.configure(width=w)
         height = max(h, need)
         c.itemconfigure(self._canvas_win, width=w, height=height)
         c.configure(scrollregion=(0, 0, w, height))
@@ -5560,12 +5835,15 @@ class App(tk.Tk):
                 c.yview_moveto(0)
 
     def _on_wheel(self, e):
-        """Mouse wheel scrolls the main window — unless the pointer is over something that scrolls itself."""
+        """Mouse wheel over the sidebar scrolls it (when it's taller than the window) — unless the pointer is
+        over something that scrolls itself."""
         if not self._vsb_shown:
             return
         w = e.widget
         try:
             if not isinstance(w, tk.Misc) or w.winfo_toplevel() is not self:
+                return
+            if not str(w).startswith(str(self._side_holder)):
                 return
             if w.winfo_class() in ('Treeview', 'Text', 'Listbox', 'TCombobox', 'TScale', 'Scale', 'TSpinbox'):
                 return
@@ -5577,8 +5855,9 @@ class App(tk.Tk):
         """Open at the last size used, or else big enough to show everything (as far as the screen allows)."""
         self.update_idletasks()
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
-        # never narrower than the Format / Options / Tools row, so nothing in it gets cut off
-        self.minsize(max(820, min(self._root_frame.winfo_reqwidth() + 20, sw - 40)), 420)
+        side_w = max(round(SIDEBAR_WIDTH * self._ui_scale), self._root_frame.winfo_reqwidth())
+        # never so narrow that the downloads list has no room beside the sidebar
+        self.minsize(min(side_w + round(560 * self._ui_scale), sw - 40), 460)
         geo = self.settings.get('_window') or ''
         m = re.match(r'^(\d+)x(\d+)\+(-?\d+)\+(-?\d+)$', geo)
         if m:
@@ -5591,8 +5870,8 @@ class App(tk.Tk):
                     except tk.TclError:
                         pass
                 return
-        need_w = max(980, self._root_frame.winfo_reqwidth() + 20)
-        need_h = max(720, self._root_frame.winfo_reqheight() + 4)
+        need_w = max(round(1200 * self._ui_scale), side_w + round(780 * self._ui_scale))
+        need_h = max(round(780 * self._ui_scale), self._root_frame.winfo_reqheight() + 4)
         w, h = min(need_w, sw - 40), min(need_h, sh - 90)  # leave room for the taskbar and title bar
         self.geometry(f'{w}x{h}+{max(0, (sw - w) // 2)}+{max(0, (sh - h - 60) // 2)}')
 
@@ -5626,175 +5905,199 @@ class App(tk.Tk):
         self._apply_theme()
         self._save_settings()
 
+    def _flip_theme(self):
+        self.dark.set(not self.dark.get())
+        self._toggle_theme()
+
     # ---------- layout ----------
     def _build(self):
-        pad = {'padx': 8, 'pady': 4}
-        # Everything sits on a canvas, so when the window is too short for it all a scrollbar appears
-        # (instead of the bottom being cut off). When there is room, the download list just gets taller.
-        holder = ttk.Frame(self)
-        holder.pack(fill='both', expand=True)
-        self._canvas = tk.Canvas(holder, highlightthickness=0, borderwidth=0, background=self.palette['bg'])
-        self._vsb = ttk.Scrollbar(holder, orient='vertical', command=self._canvas.yview)
+        self._icon_buttons = []   # (button, icon name, 'side' / 'main' / 'accent' / 'danger')
+        self._thumb_blank = None
+        outer = ttk.Frame(self)
+        outer.pack(fill='both', expand=True)
+
+        # ===== Settings sidebar (left). It scrolls on its own when the window is too short for it. =====
+        holder = ttk.Frame(outer, style='Side.TFrame')
+        holder.pack(side='left', fill='y')
+        self._side_holder = holder
+        self._canvas = tk.Canvas(holder, highlightthickness=0, borderwidth=0, background=self.palette['side_bg'],
+                                 width=round(SIDEBAR_WIDTH * self._ui_scale))
+        self._vsb = ttk.Scrollbar(holder, orient='vertical', command=self._canvas.yview,
+                                  style='Side.Vertical.TScrollbar')
         self._canvas.configure(yscrollcommand=self._vsb.set)
-        self._canvas.pack(side='left', fill='both', expand=True)
+        self._canvas.pack(side='left', fill='y', expand=True)
         self._vsb_shown = False
-        root = ttk.Frame(self._canvas, padding=10)
-        self._root_frame = root
-        self._canvas_win = self._canvas.create_window(0, 0, window=root, anchor='nw')
+        side = ttk.Frame(self._canvas, style='Side.TFrame', padding=(18, 14, 18, 16))
+        self._root_frame = side
+        self._canvas_win = self._canvas.create_window(0, 0, window=side, anchor='nw')
         self._canvas.bind('<Configure>', lambda e: self._relayout())
+        side.bind('<Configure>', lambda e: self.after_idle(self._relayout))
         self.bind_all('<MouseWheel>', self._on_wheel, add='+')
 
-        # URLs
-        self.banner = tk.Frame(root)  # 'update available' strip, shown when needed
-        sbar = ttk.Frame(root)
-        self._first_section = sbar
-        sbar.pack(fill='x', pady=(0, 8))
-        ttk.Label(sbar, text='Search').pack(side='left', padx=(0, 6))
-        self.search_query = tk.StringVar()
-        ent = ttk.Entry(sbar, textvariable=self.search_query)
-        ent.pack(side='left', fill='x', expand=True)
-        ent.bind('<Return>', lambda e: self._open_search())
-        self.search_site = tk.StringVar(value='YouTube')
-        ttk.Combobox(sbar, textvariable=self.search_site, values=list(SEARCH_SITES), state='readonly',
-                     width=22).pack(side='left', padx=6)
-        ttk.Button(sbar, text='Search', command=self._open_search).pack(side='left')
-        self._search_win = None
-        top = ttk.LabelFrame(root, text='URLs (one per line — videos, playlists or channels)', padding=8)
-        self._url_section = top
-        top.pack(fill='x')
-        self.url_text = tk.Text(top, height=4, wrap='none', font=('Consolas', 10), undo=True)
-        self.url_text.grid(row=0, column=0, rowspan=4, sticky='nsew')
-        top.columnconfigure(0, weight=1)
-        ttk.Button(top, text='Paste', command=self._paste).grid(row=0, column=1, sticky='ew', padx=(8, 0))
-        ttk.Button(top, text='Clear', command=lambda: self.url_text.delete('1.0', 'end')).grid(
-            row=1, column=1, sticky='ew', padx=(8, 0), pady=4)
-        ttk.Button(top, text='From file…', command=self._load_urls).grid(row=2, column=1, sticky='ew', padx=(8, 0))
-        fb = ttk.Frame(top)
-        fb.grid(row=3, column=1, sticky='ew', padx=(8, 0), pady=(4, 0))
-        ttk.Button(fb, text='Formats…', command=self._open_formats).pack(side='left', fill='x', expand=True)
-        ttk.Button(fb, text='Pick items…', command=self._open_picker).pack(side='left', fill='x', expand=True,
-                                                                           padx=(4, 0))
-        self.watch_clipboard = tk.BooleanVar()
-        self.preview_volume = tk.DoubleVar()  # used by the Preview & clip window
-        self.clear_done = tk.BooleanVar()
-        opts_row = ttk.Frame(top)
-        opts_row.grid(row=4, column=0, columnspan=2, sticky='ew', pady=(6, 0))
-        ttk.Checkbutton(opts_row, text='Watch clipboard — links you copy are added automatically',
-                        variable=self.watch_clipboard, command=self._on_watch_toggle).pack(side='left')
-        ttk.Checkbutton(opts_row, text='Clear links when finished (failed ones stay)',
-                        variable=self.clear_done).pack(side='left', padx=(20, 0))
-        self.lbl_overrides = ttk.Label(opts_row, text='', style='Active.TLabel', cursor='hand2')
-        self.lbl_overrides.pack(side='right')
-        self.lbl_overrides.bind('<Button-1>', lambda e: self._clear_overrides())
+        def section(title):
+            ttk.Separator(side, orient='horizontal', style='Side.TSeparator').pack(fill='x', pady=(10, 8))
+            ttk.Label(side, text=title, style='SideHead.TLabel').pack(anchor='w', pady=(0, 6))
+            f = ttk.Frame(side, style='Side.TFrame')
+            f.pack(fill='x')
+            return f
 
-        # Options
-        opt = ttk.Frame(root)
-        opt.pack(fill='x', pady=(8, 0))
-        opt.columnconfigure(0, weight=1)
-        opt.columnconfigure(1, weight=1)
+        def field(parent, label, widget_factory, row, col, padx=(0, 0)):
+            box = ttk.Frame(parent, style='Side.TFrame')
+            box.grid(row=row, column=col, sticky='ew', padx=padx, pady=(0, 6))
+            lbl = ttk.Label(box, text=label, style='SideHint.TLabel')
+            lbl.pack(anchor='w', pady=(0, 2))
+            w = widget_factory(box)
+            w.pack(fill='x')
+            return w
+
+        def icon_button(parent, name, text, tip, command, where='side', style='Icon.Side.TButton'):
+            b = ttk.Button(parent, text=text, command=command, style=style)
+            if _icon_png(name, '#000000', 8) is not None:  # Pillow is there: show the icon instead of the word
+                b.configure(text='', compound='image')
+                self._icon_buttons.append((b, name, where))
+            Tip(b, tip)
+            return b
+
+        # -- brand and tools
+        brand = ttk.Frame(side, style='Side.TFrame')
+        brand.pack(fill='x')
+        logo = getattr(self, '_icon_imgs', None)
+        small = None
+        for d in (RES_DIR, HERE):
+            path = os.path.join(d, 'assets', 'grabbit_32.png')
+            if os.path.exists(path):
+                try:
+                    small = self._logo_img = tk.PhotoImage(master=self, file=path)
+                except tk.TclError:
+                    pass
+                break
+        ttk.Label(brand, text=APP_NAME, image=small or '', compound='left' if small else 'none',
+                  style='Brand.TLabel').pack(side='left')
+        del logo
+        self.dark = tk.BooleanVar()
+        self.btn_theme = icon_button(brand, 'moon', 'Dark mode', 'Dark mode on or off', self._flip_theme)
+        self.btn_theme.pack(side='right')
+        if self.btn_theme in [b for b, _, _ in self._icon_buttons]:  # its icon follows the theme, not a list entry
+            self._icon_buttons = [t for t in self._icon_buttons if t[0] is not self.btn_theme]
+        else:
+            self.btn_theme.configure(text='Dark mode')
+        icon_button(brand, 'updates', 'Updates', 'Check for updates',
+                    lambda: self._check_updates(quiet=False)).pack(side='right', padx=(0, 4))
+        icon_button(brand, 'convert', 'Convert…', 'Convert files to another format…',
+                    self._open_convert).pack(side='right', padx=(0, 4))
+        icon_button(brand, 'library', 'Library', 'Library: everything you have downloaded',
+                    self._open_library).pack(side='right', padx=(0, 4))
 
         # -- Format
-        fmt = ttk.LabelFrame(opt, text='Format', padding=8)
-        fmt.grid(row=0, column=0, sticky='nsew')
+        fmt = section('Format')
+        fmt.columnconfigure(0, weight=1, uniform='f')
+        fmt.columnconfigure(1, weight=1, uniform='f')
         self.mode = tk.StringVar()
-        ttk.Radiobutton(fmt, text='Video', value='video', variable=self.mode, command=self._on_mode).grid(
-            row=0, column=0, sticky='w')
-        ttk.Radiobutton(fmt, text='Audio only', value='audio', variable=self.mode, command=self._on_mode).grid(
-            row=0, column=1, sticky='w')
+        seg = tk.Frame(fmt, borderwidth=0, highlightthickness=0)
+        seg.grid(row=0, column=0, columnspan=2, sticky='ew', pady=(0, 8))
+        self._seg_frame = seg
+        self._seg_buttons = {}
+        for i, (value, text) in enumerate((('video', 'Video'), ('audio', 'Audio only'))):
+            seg.columnconfigure(i, weight=1, uniform='s')
+            b = tk.Radiobutton(seg, text=text, value=value, variable=self.mode, command=self._on_mode,
+                               indicatoron=False, relief='flat', borderwidth=0, overrelief='flat', offrelief='flat',
+                               highlightthickness=0, font=('Segoe UI', 10, 'bold'), pady=4, cursor='hand2')
+            b.grid(row=0, column=i, sticky='ew', padx=(0 if i == 0 else 3, 0))
+            self._seg_buttons[value] = b
+        self.mode.trace_add('write', lambda *_: self._paint_choices())
 
         self.quality = tk.StringVar()
         self.container = tk.StringVar()
         self.audio_format = tk.StringVar()
         self.audio_quality = tk.StringVar()
-        ttk.Label(fmt, text='Max quality').grid(row=1, column=0, sticky='w', pady=(6, 0))
-        self.cb_quality = ttk.Combobox(fmt, textvariable=self.quality, values=VIDEO_QUALITIES, state='readonly', width=14)
-        self.cb_quality.grid(row=1, column=1, sticky='w', pady=(6, 0))
-        ttk.Label(fmt, text='Container').grid(row=2, column=0, sticky='w')
-        self.cb_container = ttk.Combobox(fmt, textvariable=self.container, values=CONTAINERS, state='readonly', width=14)
-        self.cb_container.grid(row=2, column=1, sticky='w', pady=2)
-        ttk.Label(fmt, text='Audio format').grid(row=3, column=0, sticky='w')
-        self.cb_afmt = ttk.Combobox(fmt, textvariable=self.audio_format, values=AUDIO_FORMATS, state='readonly', width=14)
-        self.cb_afmt.grid(row=3, column=1, sticky='w', pady=2)
-        ttk.Label(fmt, text='Audio quality').grid(row=4, column=0, sticky='w')
-        self.cb_aq = ttk.Combobox(fmt, textvariable=self.audio_quality, values=AUDIO_QUALITIES, state='readonly', width=14)
-        self.cb_aq.grid(row=4, column=1, sticky='w', pady=2)
+        self.cb_quality = field(fmt, 'Max quality', lambda m: ttk.Combobox(
+            m, textvariable=self.quality, values=VIDEO_QUALITIES, state='readonly', width=12, style='Side.TCombobox'),
+            1, 0, (0, 6))
+        self.cb_container = field(fmt, 'Container', lambda m: ttk.Combobox(
+            m, textvariable=self.container, values=CONTAINERS, state='readonly', width=12, style='Side.TCombobox'),
+            1, 1, (6, 0))
+        self.cb_afmt = field(fmt, 'Audio format', lambda m: ttk.Combobox(
+            m, textvariable=self.audio_format, values=AUDIO_FORMATS, state='readonly', width=12,
+            style='Side.TCombobox'), 2, 0, (0, 6))
+        self.cb_aq = field(fmt, 'Audio quality', lambda m: ttk.Combobox(
+            m, textvariable=self.audio_quality, values=AUDIO_QUALITIES, state='readonly', width=12,
+            style='Side.TCombobox'), 2, 1, (6, 0))
 
         self._make_option_vars()
-        ef = ttk.Frame(fmt)
-        ef.grid(row=5, column=0, columnspan=2, sticky='w', pady=(4, 0))
-        ttk.Checkbutton(ef, text='Embed thumbnail', variable=self.embed_thumb).pack(side='left')
-        ttk.Checkbutton(ef, text='Embed metadata', variable=self.metadata).pack(side='left', padx=(16, 0))
-        self.chk_chapters = ttk.Checkbutton(fmt, text='Embed chapters (video)', variable=self.chapters)
-        self.chk_chapters.grid(row=6, column=0, columnspan=2, sticky='w', pady=(2, 0))
-
+        chips = tk.Frame(fmt, borderwidth=0, highlightthickness=0)
+        chips.grid(row=3, column=0, columnspan=2, sticky='w', pady=(2, 6))
+        self._chip_frame = chips
+        self._chips = []
+        for var, text, tip in ((self.embed_thumb, 'Embed thumbnail', 'Put the thumbnail inside the file as its cover'),
+                               (self.metadata, 'Embed metadata', 'Put the title, artist, date and so on inside the file'),
+                               (self.chapters, 'Embed chapters', 'Embed chapters (video): mark the chapters inside the file')):
+            b = tk.Checkbutton(chips, text=text, variable=var, indicatoron=False, relief='flat', borderwidth=0,
+                               offrelief='flat', overrelief='flat', highlightthickness=1, padx=9, pady=2,
+                               font=('Segoe UI', 9, 'bold'), cursor='hand2', command=self._paint_choices)
+            b.pack(side='left', padx=(0, 6))
+            Tip(b, tip)
+            self._chips.append((var, b))
+            var.trace_add('write', lambda *_: self._paint_choices())
+            if var is self.chapters:
+                self.chk_chapters = b
         self.subs = tk.BooleanVar()
         self.sub_langs = tk.StringVar()
-        sf = ttk.Frame(fmt)
-        sf.grid(row=7, column=0, columnspan=2, sticky='w', pady=(2, 0))
-        self.chk_subs = ttk.Checkbutton(sf, text='Embed subtitles, languages:', variable=self.subs)
+        sf = ttk.Frame(fmt, style='Side.TFrame')
+        sf.grid(row=4, column=0, columnspan=2, sticky='ew')
+        self.chk_subs = ttk.Checkbutton(sf, text='Embed subtitles, languages', variable=self.subs,
+                                        style='Side.TCheckbutton')
         self.chk_subs.pack(side='left')
-        self.ent_langs = ttk.Entry(sf, textvariable=self.sub_langs, width=10)
-        self.ent_langs.pack(side='left', padx=4)
+        self.ent_langs = ttk.Entry(sf, textvariable=self.sub_langs, width=10, style='Side.TEntry')
+        self.ent_langs.pack(side='left', fill='x', expand=True, padx=(8, 0))
 
-
-        # -- Options (beside Format, using the space to its right)
-        ext = ttk.LabelFrame(opt, text='Options', padding=8)
-        ext.grid(row=0, column=1, sticky='nsew', padx=(8, 0))
-        ext.columnconfigure(1, weight=1)
-        left = ttk.Frame(ext)
-        left.grid(row=0, column=0, sticky='nw')
-        right = ttk.Frame(ext)
-        right.grid(row=0, column=1, sticky='nw', padx=(16, 0))
-
-        ttk.Checkbutton(left, text='Remove sponsors (SponsorBlock)', variable=self.sponsorblock).pack(anchor='w')
-        ttk.Checkbutton(left, text='Skip files that already exist', variable=self.skip_existing).pack(anchor='w')
-        ttk.Checkbutton(left, text='Delete unfinished files on cancel', variable=self.clean_on_cancel).pack(
-            anchor='w')
-        ttk.Checkbutton(left, text='Go easy on YouTube', variable=self.go_easy_youtube).pack(anchor='w')
-        ttk.Checkbutton(left, text='Pick items when adding a playlist', variable=self.pick_playlist_items).pack(
-            anchor='w')
-        ttk.Checkbutton(left, text='Minimize to the tray', variable=self.tray_on_minimize).pack(anchor='w')
-        ttk.Checkbutton(left, text='Record live streams from the start', variable=self.live_from_start).pack(
-            anchor='w')
-        ttk.Checkbutton(left, text="Wait for streams that haven't started", variable=self.wait_live).pack(
-            anchor='w')
-
-        ttk.Label(right, text='Concurrent Download Limit').grid(row=0, column=0, sticky='w')
-        ttk.Spinbox(right, from_=1, to=10, textvariable=self.parallel, width=4, state='readonly', wrap=False).grid(
-            row=0, column=1, sticky='w', padx=(8, 0), pady=(0, 2))
-        ttk.Label(right, text='Speed limit').grid(row=1, column=0, sticky='w')
-        sl = ttk.Frame(right)
-        sl.grid(row=1, column=1, sticky='w', padx=(8, 0), pady=2)
-        ttk.Entry(sl, textvariable=self.rate_limit, width=7).pack(side='left')
-        ttk.Label(sl, text='e.g. 2M', style='Hint.TLabel').pack(side='left', padx=(6, 0))
-        ttk.Label(right, text='Playlist links').grid(row=2, column=0, sticky='w')
-        ttk.Combobox(right, textvariable=self.playlist, values=PLAYLIST_MODES, state='readonly', width=15).grid(
-            row=2, column=1, sticky='w', padx=(8, 0), pady=2)
-        ttk.Label(right, text='Cookies from').grid(row=3, column=0, sticky='w')
-        ttk.Combobox(right, textvariable=self.cookies_browser, values=BROWSERS, state='readonly', width=15).grid(
-            row=3, column=1, sticky='w', padx=(8, 0), pady=2)
-        nf = ttk.Frame(right)
-        nf.grid(row=4, column=0, columnspan=2, sticky='w', pady=(2, 0))
-        ttk.Checkbutton(nf, text='Only get new items', variable=self.only_new).pack(side='left')
-        ttk.Button(nf, text='Forget…', width=8, command=self._forget_history).pack(side='left', padx=(6, 0))
-        nt = ttk.Frame(right)
-        nt.grid(row=5, column=0, columnspan=2, sticky='w')
-        ttk.Checkbutton(nt, text='Notify when done', variable=self.notify_done).pack(side='left')
-        ttk.Checkbutton(nt, text='with sound', variable=self.notify_sound).pack(side='left', padx=(8, 0))
-
-        # -- Tools (moved up from the bottom button row)
-        tools = ttk.LabelFrame(opt, text='Tools', padding=8)
-        tools.grid(row=0, column=2, sticky='nsew', padx=(8, 0))
-        ttk.Button(tools, text='Library', command=self._open_library).pack(fill='x')
-        ttk.Button(tools, text='Convert…', command=self._open_convert).pack(fill='x', pady=(6, 0))
-        ttk.Button(tools, text='Updates', command=lambda: self._check_updates(quiet=False)).pack(fill='x', pady=(6, 0))
-        self.dark = tk.BooleanVar()
-        ttk.Checkbutton(tools, text='Dark mode', variable=self.dark, command=self._toggle_theme).pack(
-            side='bottom', anchor='w')
+        # -- Options
+        ext = section('Options')
+        ext.columnconfigure(0, weight=1, uniform='o')
+        ext.columnconfigure(1, weight=1, uniform='o')
+        sw_style = 'Switch.TCheckbutton' if self._switch_imgs else 'Side.TCheckbutton'
+        for i, (var, text, tip) in enumerate((
+                (self.sponsorblock, 'Remove sponsors', 'Remove sponsors (SponsorBlock): cut sponsored segments out'),
+                (self.skip_existing, 'Skip existing files', 'Skip files that already exist in the folder'),
+                (self.clean_on_cancel, 'Delete unfinished on cancel', 'Delete unfinished files on cancel'),
+                (self.go_easy_youtube, 'Go easy on YouTube',
+                 'Go easy on YouTube: pause a little between downloads so YouTube is less likely to block you'),
+                (self.pick_playlist_items, 'Pick playlist items', 'Pick items when adding a playlist'),
+                (self.tray_on_minimize, 'Minimize to the tray', 'Minimize to the tray instead of the taskbar'),
+                (self.live_from_start, 'Record live from start', 'Record live streams from the start'),
+                (self.wait_live, 'Wait for live streams', "Wait for streams that haven't started yet"))):
+            c = ttk.Checkbutton(ext, text=text, variable=var, style=sw_style)
+            c.grid(row=i // 2, column=i % 2, sticky='ew', padx=(0, 10) if i % 2 == 0 else (10, 0), pady=1)
+            Tip(c, tip)
+        nums = ttk.Frame(ext, style='Side.TFrame')
+        nums.grid(row=4, column=0, columnspan=2, sticky='ew', pady=(8, 0))
+        nums.columnconfigure(0, weight=1, uniform='n')
+        nums.columnconfigure(1, weight=1, uniform='n')
+        field(nums, 'Concurrent Download Limit', lambda m: ttk.Spinbox(
+            m, from_=1, to=10, textvariable=self.parallel, width=4, state='readonly', wrap=False,
+            style='Side.TSpinbox'), 0, 0, (0, 6))
+        field(nums, 'Speed limit, e.g. 2M', lambda m: ttk.Entry(m, textvariable=self.rate_limit, width=8,
+                                                                 style='Side.TEntry'), 0, 1, (6, 0))
+        field(nums, 'Playlist links', lambda m: ttk.Combobox(
+            m, textvariable=self.playlist, values=PLAYLIST_MODES, state='readonly', width=12,
+            style='Side.TCombobox'), 1, 0, (0, 6))
+        field(nums, 'Cookies from', lambda m: ttk.Combobox(
+            m, textvariable=self.cookies_browser, values=BROWSERS, state='readonly', width=12,
+            style='Side.TCombobox'), 1, 1, (6, 0))
+        nf = ttk.Frame(ext, style='Side.TFrame')
+        nf.grid(row=5, column=0, columnspan=2, sticky='ew', pady=(2, 0))
+        ttk.Checkbutton(nf, text='Only get new items', variable=self.only_new, style='Side.TCheckbutton').pack(
+            side='left')
+        ttk.Button(nf, text='Forget…', command=self._forget_history, style='Side.TButton').pack(
+            side='left', padx=(10, 0))
+        nt = ttk.Frame(ext, style='Side.TFrame')
+        nt.grid(row=6, column=0, columnspan=2, sticky='ew', pady=(6, 0))
+        ttk.Checkbutton(nt, text='Notify when done', variable=self.notify_done, style='Side.TCheckbutton').pack(
+            side='left')
+        ttk.Checkbutton(nt, text='with sound', variable=self.notify_sound, style='Side.TCheckbutton').pack(
+            side='left', padx=(16, 0))
 
         # -- Output
-        out = ttk.LabelFrame(root, text='Output', padding=8)
-        out.pack(fill='x', pady=(8, 0))
+        out = section('Output')
         out.columnconfigure(1, weight=1)
         self.outdir = tk.StringVar()
         self.outdir_audio = tk.StringVar()
@@ -5803,118 +6106,231 @@ class App(tk.Tk):
         self.lbl_dirs = {}
         for r, (mode, label, var) in enumerate((('video', 'Video folder', self.outdir),
                                                  ('audio', 'Audio folder', self.outdir_audio))):
-            self.lbl_dirs[mode] = ttk.Label(out, text=label)
-            self.lbl_dirs[mode].grid(row=r, column=0, sticky='w', pady=(0, 3))
-            ttk.Entry(out, textvariable=var).grid(row=r, column=1, sticky='ew', padx=6, pady=(0, 3))
-            ttk.Button(out, text='Browse…', command=lambda v=var: self._browse(v)).grid(row=r, column=2, pady=(0, 3))
-            ttk.Button(out, text='Open', command=lambda v=var: self._open_outdir(v)).grid(
-                row=r, column=3, padx=(4, 0), pady=(0, 3))
-        ttk.Label(out, text='File name').grid(row=2, column=0, sticky='w', pady=4)
-        ttk.Combobox(out, textvariable=self.template, values=[
+            self.lbl_dirs[mode] = ttk.Label(out, text=label, style='Side.TLabel')
+            self.lbl_dirs[mode].grid(row=r, column=0, sticky='w', pady=(0, 5), padx=(0, 8))
+            ttk.Entry(out, textvariable=var, style='Side.TEntry').grid(row=r, column=1, sticky='ew', pady=(0, 5))
+            icon_button(out, 'folder', 'Browse…', 'Choose a folder…', lambda v=var: self._browse(v)).grid(
+                row=r, column=2, padx=(6, 0), pady=(0, 5))
+            icon_button(out, 'open', 'Open', 'Open this folder', lambda v=var: self._open_outdir(v)).grid(
+                row=r, column=3, padx=(4, 0), pady=(0, 5))
+        ttk.Label(out, text='File name', style='Side.TLabel').grid(row=2, column=0, sticky='w', padx=(0, 8))
+        ttk.Combobox(out, textvariable=self.template, style='Side.TCombobox', values=[
             '%(title)s [%(id)s].%(ext)s',
             '%(title)s.%(ext)s',
             '%(uploader)s - %(title)s.%(ext)s',
             '%(playlist_title|Singles)s/%(playlist_index|)s%(playlist_index& - |)s%(title)s.%(ext)s',
             '%(uploader)s/%(upload_date>%Y-%m-%d)s - %(title)s.%(ext)s',
-        ]).grid(row=2, column=1, sticky='ew', padx=6, pady=4)
+        ]).grid(row=2, column=1, columnspan=3, sticky='ew')
+        self.lbl_example = ttk.Label(out, text='', style='SideHint.TLabel',
+                                     wraplength=round((SIDEBAR_WIDTH - 130) * self._ui_scale))
+        self.lbl_example.grid(row=3, column=1, columnspan=3, sticky='w', pady=(3, 2))
         self.suno_id = tk.BooleanVar()
-        ttk.Checkbutton(out, text='Add song ID to Suno names', variable=self.suno_id).grid(
-            row=2, column=2, columnspan=2, sticky='w', padx=(4, 0))
-        self.lbl_example = ttk.Label(out, text='', style='Hint.TLabel')
-        self.lbl_example.grid(row=3, column=1, columnspan=3, sticky='w', padx=6, pady=(0, 4))
-        ttk.Label(out, text='Extra arguments').grid(row=4, column=0, sticky='w')
-        ttk.Entry(out, textvariable=self.extra_args).grid(row=4, column=1, sticky='ew', padx=6)
-        ttk.Button(out, text='Pick…', command=self._pick_args).grid(row=4, column=2, sticky='ew')
-        ttk.Button(out, text='Show command', command=self._show_cmd).grid(row=4, column=3, sticky='ew', padx=(4, 0))
+        ttk.Checkbutton(out, text='Add song ID to Suno names', variable=self.suno_id, style='Side.TCheckbutton').grid(
+            row=4, column=1, columnspan=3, sticky='w')
+
+        # -- Clip and extras
+        clip = section('Clip and extras')
         self.clip_start = tk.StringVar()
         self.clip_end = tk.StringVar()
         self.clip_precise = tk.BooleanVar()
-        self.lbl_clip = ttk.Label(out, text='Clip section')
-        self.lbl_clip.grid(row=5, column=0, sticky='w', pady=(4, 0))
-        cf = ttk.Frame(out)
-        cf.grid(row=5, column=1, columnspan=3, sticky='w', padx=6, pady=(4, 0))
-        ttk.Button(cf, text='Preview…', command=self._open_preview).pack(side='left', padx=(0, 10))
-        ttk.Label(cf, text='Start').pack(side='left')
-        ttk.Entry(cf, textvariable=self.clip_start, width=9).pack(side='left', padx=(4, 10))
-        ttk.Label(cf, text='End').pack(side='left')
-        ttk.Entry(cf, textvariable=self.clip_end, width=9).pack(side='left', padx=(4, 6))
-        ttk.Button(cf, text='✕', width=3, command=lambda: (self.clip_start.set(''), self.clip_end.set(''))).pack(
-            side='left')
-        ttk.Checkbutton(cf, text='Precise cut', variable=self.clip_precise).pack(side='left', padx=(10, 0))
-        self.lbl_clip_hint = ttk.Label(cf, text='e.g. 1:30 to 2:45 — leave blank for the whole thing',
-                                       style='Hint.TLabel')
+        cf = ttk.Frame(clip, style='Side.TFrame')
+        cf.pack(fill='x')
+        self.lbl_clip = ttk.Label(cf, text='Clip', style='Side.TLabel')
+        self.lbl_clip.pack(side='left', padx=(0, 8))
+        ttk.Button(cf, text='Preview…', command=self._open_preview, style='Side.TButton').pack(side='left', padx=(0, 8))
+        ttk.Label(cf, text='Start', style='SideHint.TLabel').pack(side='left')
+        ttk.Entry(cf, textvariable=self.clip_start, width=7, style='Side.TEntry').pack(side='left', padx=(4, 8))
+        ttk.Label(cf, text='End', style='SideHint.TLabel').pack(side='left')
+        ttk.Entry(cf, textvariable=self.clip_end, width=7, style='Side.TEntry').pack(side='left', padx=(4, 6))
+        x = ttk.Button(cf, text='✕', width=3, style='Side.TButton',
+                       command=lambda: (self.clip_start.set(''), self.clip_end.set('')))
+        x.pack(side='left')
+        Tip(x, 'Clear the clip times')
+        cp = ttk.Frame(clip, style='Side.TFrame')
+        cp.pack(fill='x', pady=(6, 0))
+        ttk.Checkbutton(cp, text='Precise cut', variable=self.clip_precise, style='Side.TCheckbutton').pack(
+            side='left', anchor='n')
+        self.lbl_clip_hint = ttk.Label(cp, text='e.g. 1:30 to 2:45 — leave blank for the whole thing',
+                                       style='SideHint.TLabel', wraplength=round((SIDEBAR_WIDTH - 150) * self._ui_scale))
+        self.lbl_clip_hint.pack(side='left', padx=(12, 0), anchor='n')
         self.clip_precise.trace_add('write', lambda *_: self._on_clip_change())
-        self.lbl_clip_hint.pack(side='left', padx=(10, 0))
         for v in (self.clip_start, self.clip_end):
             v.trace_add('write', lambda *_: self._on_clip_change())
+        xa = ttk.Frame(clip, style='Side.TFrame')
+        xa.pack(fill='x', pady=(8, 0))
+        ttk.Label(xa, text='Extra arguments', style='SideHint.TLabel').pack(anchor='w', pady=(0, 2))
+        xr = ttk.Frame(xa, style='Side.TFrame')
+        xr.pack(fill='x')
+        ttk.Entry(xr, textvariable=self.extra_args, style='Side.TEntry').pack(side='left', fill='x', expand=True)
+        ttk.Button(xr, text='Pick…', command=self._pick_args, style='Side.TButton').pack(side='left', padx=(6, 0))
+        ttk.Button(xr, text='Show command', command=self._show_cmd, style='Side.TButton').pack(
+            side='left', padx=(4, 0))
 
-        # -- Buttons
-        bar = ttk.Frame(root)
-        bar.pack(fill='x', pady=8)
-        self.btn_go = ttk.Button(bar, text='⬇  Download', style='Accent.TButton', command=self._start)
-        self.btn_go.pack(side='left')
-        self.btn_cancel = ttk.Button(bar, text='Cancel', command=self._cancel, state='disabled')
-        self.btn_cancel.pack(side='left', padx=6)
-        self.btn_stop_live = ttk.Button(bar, text='■  Stop & save selected', command=self._stop_selected_live,
-                                        state='disabled')
-        self.btn_stop_live.pack(side='left', padx=(0, 6))
-        ttk.Button(bar, text='Clear list', command=self._clear_list).pack(side='left')
-        self.btn_retry = ttk.Button(bar, text='↻  Retry failed', command=self._retry_failed, state='disabled')
-        self.btn_retry.pack(side='left', padx=6)
+        # ===== Main area (right): search, links, downloads =====
+        main = ttk.Frame(outer, padding=(18, 14, 18, 12))
+        main.pack(side='left', fill='both', expand=True)
+        self.banner = tk.Frame(main)  # 'update available' strip, shown when needed
+        sbar = ttk.Frame(main)
+        self._first_section = sbar
+        sbar.pack(fill='x', pady=(0, 10))
+        self.search_query = tk.StringVar()
+        sico = ttk.Label(sbar, text='Search')
+        sico.pack(side='left', padx=(0, 6))
+        self._search_icon_label = sico
+        ent = ttk.Entry(sbar, textvariable=self.search_query, font=('Segoe UI', 10))
+        ent.pack(side='left', fill='x', expand=True, ipady=3)
+        ent.bind('<Return>', lambda e: self._open_search())
+        self.search_site = tk.StringVar(value='YouTube')
+        ttk.Combobox(sbar, textvariable=self.search_site, values=list(SEARCH_SITES), state='readonly',
+                     width=18).pack(side='left', padx=8, ipady=3)
+        ttk.Button(sbar, text='Search', command=self._open_search).pack(side='left', ipady=1)
+        self._search_win = None
+
+        # -- Links card
+        card = tk.Frame(main, highlightthickness=1, borderwidth=0)
+        card.pack(fill='x')
+        self._links_card = card
+        inner = ttk.Frame(card, style='Card.TFrame', padding=(10, 8, 10, 8))
+        inner.pack(fill='both', expand=True)
+        self.url_text = tk.Text(inner, height=4, wrap='none', font=('Consolas', 10), undo=True)
+        self.url_text.pack(fill='x')
+        self.watch_clipboard = tk.BooleanVar()
+        self.preview_volume = tk.DoubleVar()  # used by the Preview & clip window
+        self.clear_done = tk.BooleanVar()
+        hint = ttk.Frame(inner, style='Card.TFrame')
+        hint.pack(fill='x', pady=(4, 0))
+        self._url_section = ttk.Label(hint, text='One link per line: videos, playlists or channels',
+                                      style='CardHint.TLabel')
+        self._url_section.pack(side='left')
+        self.lbl_overrides = ttk.Label(hint, text='', style='CardActive.TLabel', cursor='hand2')
+        self.lbl_overrides.pack(side='right')
+        self.lbl_overrides.bind('<Button-1>', lambda e: self._clear_overrides())
+        row = ttk.Frame(inner, style='Card.TFrame')
+        row.pack(fill='x', pady=(8, 0))
+        ttk.Button(row, text='Paste', command=self._paste).pack(side='left')
+        ttk.Button(row, text='Clear', command=lambda: self.url_text.delete('1.0', 'end')).pack(side='left', padx=(6, 0))
+        ttk.Button(row, text='From file…', command=self._load_urls).pack(side='left', padx=(6, 0))
+        ttk.Button(row, text='Formats…', command=self._open_formats).pack(side='left', padx=(6, 0))
+        ttk.Button(row, text='Pick items…', command=self._open_picker).pack(side='left', padx=(6, 0))
+        c = ttk.Checkbutton(row, text='Clear links when finished', variable=self.clear_done, style='Card.TCheckbutton')
+        c.pack(side='right')
+        Tip(c, 'Clear links when finished (failed ones stay)')
+        c = ttk.Checkbutton(row, text='Watch clipboard', variable=self.watch_clipboard, command=self._on_watch_toggle,
+                            style='Card.TCheckbutton')
+        c.pack(side='right', padx=(0, 16))
+        Tip(c, 'Watch clipboard: links you copy are added automatically')
+
+        # -- Downloads header and buttons
+        bar = ttk.Frame(main)
+        bar.pack(fill='x', pady=(14, 8))
+        ttk.Label(bar, text='Downloads', style='Title.TLabel').pack(side='left')
         self.status = tk.StringVar(value='Ready')
-        ttk.Label(bar, textvariable=self.status).pack(side='right')
+        ttk.Label(bar, textvariable=self.status, style='Hint.TLabel').pack(side='left', padx=(12, 0), pady=(4, 0))
+        self.btn_go = ttk.Button(bar, text='⬇  Download', style='Accent.TButton', command=self._start)
+        self.btn_go.pack(side='right')
+        if _icon_png('download', '#000000', 8) is not None:
+            self.btn_go.configure(text='Download', compound='left')
+            self._icon_buttons.append((self.btn_go, 'download', 'accent'))
+        self.btn_retry = ttk.Button(bar, text='↻  Retry failed', command=self._retry_failed, state='disabled')
+        self.btn_retry.pack(side='right', padx=(0, 8))
+        ttk.Button(bar, text='Clear list', command=self._clear_list).pack(side='right', padx=(0, 6))
+        self.btn_stop_live = ttk.Button(bar, text='■  Stop & save selected', command=self._stop_selected_live,
+                                        state='disabled', style='Danger.TButton')
+        self.btn_stop_live.pack(side='right', padx=(0, 6))
+        self.btn_cancel = ttk.Button(bar, text='Cancel', command=self._cancel, state='disabled')
+        self.btn_cancel.pack(side='right', padx=(0, 6))
 
         # -- Queue + log
-        pane = ttk.PanedWindow(root, orient='vertical')
+        pane = ttk.PanedWindow(main, orient='vertical')
         pane.pack(fill='both', expand=True)
 
-        tf = ttk.Frame(pane)
+        lc = tk.Frame(pane, borderwidth=0, highlightthickness=0, padx=1, pady=1)  # 1px border around the list
+        self._list_card = lc
+        tf = ttk.Frame(lc)
+        tf.pack(fill='both', expand=True)
         cols = ('title', 'progress', 'size', 'speed', 'eta', 'status')
-        self.tree = ttk.Treeview(tf, columns=cols, show='headings', height=6)
+        self.tree = ttk.Treeview(tf, columns=cols, show='tree headings', height=6, style='Queue.Treeview')
+        self.tree.heading('#0', text='')
+        self.tree.column('#0', width=THUMB_W + 16, minwidth=THUMB_W + 16, stretch=False, anchor='center')
         for c, w, anchor in (('title', 420, 'w'), ('progress', 80, 'e'), ('size', 90, 'e'),
                              ('speed', 100, 'e'), ('eta', 60, 'e'), ('status', 150, 'w')):
-            self.tree.heading(c, text=c.capitalize() if c != 'eta' else 'ETA')
+            self.tree.heading(c, text=c.capitalize() if c != 'eta' else 'ETA', anchor=anchor)
             try:
                 w = max(40, int(self._col_widths.get(c, w)))
             except (TypeError, ValueError):
                 pass
             # only the last column soaks up spare room, so every other column keeps the width you drag it to
             self.tree.column(c, width=w, minwidth=40, anchor=anchor, stretch=(c == 'status'))
+        if _switch_png(True, '#000000'):  # Pillow is there: thumbnails can be shown
+            self._thumb_blank = tk.PhotoImage(master=self, width=THUMB_W, height=THUMB_H)
+        else:
+            self.tree.column('#0', width=0, minwidth=0)
         vs = ttk.Scrollbar(tf, orient='vertical', command=self.tree.yview)
         hs = ttk.Scrollbar(tf, orient='horizontal', command=self.tree.xview)
         self.tree.configure(yscrollcommand=vs.set, xscrollcommand=hs.set)
         hs.pack(side='bottom', fill='x')
         self.tree.pack(side='left', fill='both', expand=True)
-        self._list_specs = [('title', 420, 120, True), ('progress', 80, 60, False), ('size', 90, 60, False),
-                            ('speed', 100, 70, False), ('eta', 60, 50, False), ('status', 150, 80, True)]
-        self.tree.bind('<Configure>', lambda e: fit_tree_columns(self.tree, self._list_specs), add='+')
+        self._list_specs = [('title', 420, 120, True), ('progress', 150, 90, False), ('size', 90, 60, False),
+                            ('speed', 100, 70, False), ('eta', 64, 50, False), ('status', 190, 80, True)]
+        thumb_w = int(self.tree.column('#0', 'width'))
+        self.tree.bind('<Configure>', lambda e: fit_tree_columns(self.tree, self._list_specs, padding=4 + thumb_w),
+                       add='+')
         vs.pack(side='right', fill='y')
-        self.tree.tag_configure('done', foreground='#1a7f37')
-        self.tree.tag_configure('err', foreground='#cf222e')
         self.tree.bind('<Double-1>', self._open_row)
         self.tree.bind('<Button-3>', self._row_menu)
         self.tree.bind('<Button-2>' if sys.platform == 'darwin' else '<Control-Button-1>', self._row_menu)
-        self.bars = TreeProgressBars(self.tree, 'progress', lambda: self.palette,
+        self.bars = TreeProgressBars(self.tree, 'progress', lambda: dict(self.palette, list_bg=self.palette['surface']),
                                      on_double=self._open_row, on_menu=self._row_menu)
         self.row_paths = {}   # iid -> downloaded file
         self.row_urls = {}    # iid -> page link
         self.row_jobs = {}    # iid -> job to re-run if it failed
-        pane.add(tf, weight=3)
+        self.row_imgs = {}    # iid -> its thumbnail (kept alive here)
+        self._thumb_asked = set()
+        self._thumb_jobs = None
+        pane.add(lc, weight=4)
 
         lf = ttk.Frame(pane)
         self.progress = ttk.Progressbar(lf, mode='determinate', maximum=100)
-        self.progress.pack(fill='x', pady=(4, 4))
-        self.log = tk.Text(lf, height=5, wrap='word', font=('Consolas', 9), state='disabled',
-                           background='#1e1e1e', foreground='#d4d4d4', insertbackground='white')
+        self.progress.pack(fill='x', pady=(8, 6))
+        self.log = tk.Text(lf, height=4, wrap='word', font=('Consolas', 9), state='disabled')
         ls = ttk.Scrollbar(lf, orient='vertical', command=self.log.yview)
         self.log.configure(yscrollcommand=ls.set)
         self.log.pack(side='left', fill='both', expand=True)
         ls.pack(side='right', fill='y')
-        self.log.tag_configure('warn', foreground='#e3b341')
-        self.log.tag_configure('err', foreground='#ff7b72')
-        pane.add(lf, weight=2)
+        pane.add(lf, weight=1)
+        if _icon_png('search', '#000000', 8) is not None:
+            self._search_icon_label.configure(text='', compound='image')
+            self._icon_buttons.append((self._search_icon_label, 'search', 'muted'))
 
         self.bind('<Control-Return>', lambda e: self._start())
+
+    # ---------- thumbnails in the downloads list ----------
+    def _want_thumb(self, iid, url):
+        """Fetch a row's thumbnail in the background (once per row); it shows up when it arrives."""
+        if not url or self._thumb_blank is None or iid in self._thumb_asked or not str(url).startswith('http'):
+            return
+        self._thumb_asked.add(iid)
+        if self._thumb_jobs is None:
+            self._thumb_jobs = queue.Queue()
+
+            def work():
+                while True:
+                    row, link = self._thumb_jobs.get()
+                    self.q.put(('row_thumb', (row, fetch_thumbnail(link, THUMB_W, THUMB_H))))
+            threading.Thread(target=work, daemon=True).start()
+        self._thumb_jobs.put((iid, url))
+
+    def _set_row_thumb(self, iid, png):
+        if not png:
+            return
+        try:
+            if not self.tree.exists(iid):
+                return
+            img = _png_image(png, self)
+            self.row_imgs[iid] = img
+            self.tree.item(iid, image=img)
+        except tk.TclError:
+            pass
 
     # ---------- settings ----------
     def _vars(self):
@@ -5947,16 +6363,17 @@ class App(tk.Tk):
         try:
             clip = clip_range(self._collect())
         except SettingsError:
-            self.lbl_clip.configure(style='Bad.TLabel')
-            self.lbl_clip_hint.configure(text='not a valid time yet', style='Bad.TLabel')
+            self.lbl_clip.configure(style='SideBad.TLabel')
+            self.lbl_clip_hint.configure(text='not a valid time yet', style='SideBad.TLabel')
             return
-        self.lbl_clip.configure(style='Active.TLabel' if clip else 'TLabel')
+        self.lbl_clip.configure(style='SideActive.TLabel' if clip else 'Side.TLabel')
         if clip:
             start, end = clip
             text = f'clipping {human_eta(start)} → {human_eta(end) if end is not None else "end"}'
-            self.lbl_clip_hint.configure(text=text, style='Active.TLabel')
+            self.lbl_clip_hint.configure(text=text, style='SideActive.TLabel')
         else:
-            self.lbl_clip_hint.configure(text='e.g. 1:30 to 2:45 — leave blank for the whole thing', style='Hint.TLabel')
+            self.lbl_clip_hint.configure(text='e.g. 1:30 to 2:45 — leave blank for the whole thing',
+                                         style='SideHint.TLabel')
         if clip and not self.clip_precise.get():
             self.lbl_clip_hint.configure(text=self.lbl_clip_hint.cget('text')
                                          + '  (fast cut: may start a few seconds early in some players)')
@@ -6008,7 +6425,8 @@ class App(tk.Tk):
             w.configure(state='normal' if video else 'disabled')
         # show which folder this download will go to
         for mode, lbl in self.lbl_dirs.items():
-            lbl.configure(style='Active.TLabel' if mode == self.mode.get() else 'TLabel')
+            lbl.configure(style='SideActive.TLabel' if mode == self.mode.get() else 'Side.TLabel')
+        self._paint_choices()
 
     def _paste(self):
         try:
@@ -6236,6 +6654,7 @@ class App(tk.Tk):
         self.row_paths.clear()
         self.row_urls.clear()
         self.row_jobs.clear()
+        self.row_imgs.clear()
         self.btn_retry.configure(state='disabled')
 
     def _retry(self, iids):
@@ -6284,7 +6703,7 @@ class App(tk.Tk):
             if busy and st not in ('✔ Done', 'Error', 'Skipped', 'Cancelled'):
                 continue  # don't remove items that are still being worked on
             self.tree.delete(iid)
-            for d in (self.row_paths, self.row_urls, self.row_jobs):
+            for d in (self.row_paths, self.row_urls, self.row_jobs, self.row_imgs):
                 d.pop(iid, None)
             for k, v in list(self.rows.items()):
                 if v == iid:
@@ -6618,7 +7037,7 @@ class App(tk.Tk):
                 pass
         if ok:
             self._url_section.configure(
-                text='URLs (one per line — videos, playlists or channels; you can also drag links here)')
+                text='One link per line: videos, playlists or channels. You can also drag links here.')
         return ok
 
     def _on_drop(self, data):
@@ -6752,7 +7171,8 @@ class App(tk.Tk):
     def _row(self, key, title=None):
         iid = self.rows.get(key)
         if iid is None:
-            iid = self.tree.insert('', 'end', values=(title or key, '', '', '', '', 'Starting'))
+            iid = self.tree.insert('', 'end', values=(title or key, '', '', '', '', 'Starting'),
+                                   image=self._thumb_blank or '')
             self.rows[key] = iid
             self.tree.see(iid)
         elif title:
@@ -6772,8 +7192,11 @@ class App(tk.Tk):
                 kind, data = self.q.get_nowait()
                 if kind == 'log':
                     self._log(data)
+                elif kind == 'row_thumb':
+                    self._set_row_thumb(*data)
                 elif kind == 'queued':
                     iid = self._row(data['key'], data['title'])
+                    self._want_thumb(iid, data.get('thumb'))
                     self.tree.set(iid, 'status', 'Queued')
                     if data.get('url'):
                         self.row_urls.setdefault(iid, data['url'])
@@ -6820,6 +7243,7 @@ class App(tk.Tk):
                         self.tree.set(iid, 'status', 'Stopping – keeping the recording')
                 elif kind == 'progress' and data.get('live') and data['status'] == 'downloading':
                     iid = self._row(data['key'], data['title'])
+                    self._want_thumb(iid, data.get('thumb'))
                     if data.get('url'):
                         self.row_urls[iid] = data['url']
                     self.tree.set(iid, 'progress', f'● LIVE {_clock(data.get("elapsed"))}')
@@ -6830,6 +7254,7 @@ class App(tk.Tk):
                                   else 'Recording live')
                 elif kind == 'progress':
                     iid = self._row(data['key'], data['title'])
+                    self._want_thumb(iid, data.get('thumb'))
                     if data.get('url'):
                         self.row_urls[iid] = data['url']
                     st = data['status']
