@@ -884,6 +884,134 @@ def make_ydl(opts):
     return ydl
 
 
+# ---------- live streams ----------
+# A live recording has no end, so "Cancel" on one means "stop here and keep what was recorded".
+# yt-dlp only stops a live recording cleanly on Ctrl+C, which a GUI can't send to a worker thread, so the two
+# ways it records live are taught to stop when the Worker asks:
+#   * ffmpeg (a plain live stream): told to finish ('q'), which closes the file properly;
+#   * fragments (YouTube "from the start"): no more fragments are fetched, and the pieces are merged as usual.
+# ffmpeg reports no progress while it records, so the size so far is read from its file once a second.
+_LIVE_TL = threading.local()  # .worker: the Worker downloading on this thread; .ffmpeg: a live ffmpeg recording
+_NOT_LIVE_RE = re.compile(r'not currently live|is offline|is not live|not live now', re.I)
+
+
+def _clock(sec):
+    """Elapsed time as 12:34 or 1:02:03."""
+    return human_eta(max(0, int(sec or 0))) or '0:00'
+
+
+try:
+    import yt_dlp.downloader.dash as _yd_dash
+    import yt_dlp.downloader.external as _yd_ext
+
+    class _LivePopen(_yd_ext.Popen):
+        def wait(self, timeout=None):
+            live = getattr(_LIVE_TL, 'ffmpeg', None)
+            if timeout is not None or live is None or live.get('proc') not in (None, self) or not self.stdin:
+                return super().wait(timeout)
+            live['proc'] = self
+            fd, tmp, info, worker = live['fd'], live['tmp'], live['info'], live['worker']
+            start = last_t = time.time()
+            last_size, asked = 0, None
+            while True:
+                try:
+                    return super().wait(1)
+                except subprocess.TimeoutExpired:
+                    pass
+                now = time.time()
+                if asked is not None:
+                    if now - asked > 30:  # ffmpeg didn't finish up: stop it the hard way
+                        self.kill()
+                    continue
+                try:
+                    size = os.path.getsize(tmp)
+                except OSError:
+                    size = 0
+                speed = max(0, size - last_size) / max(0.001, now - last_t)
+                last_size, last_t = size, now
+                try:
+                    fd._hook_progress({'status': 'downloading', 'downloaded_bytes': size, 'elapsed': now - start,
+                                       'speed': speed, 'tmpfilename': tmp,
+                                       'filename': tmp[:-5] if tmp.endswith('.part') else tmp}, info)
+                except Exception:
+                    pass
+                if worker.live_should_stop(info.get('id')):
+                    asked, live['stopped'] = now, True
+                    try:
+                        self.stdin.write(b'q')
+                        self.stdin.flush()
+                    except OSError:
+                        self.terminate()
+
+    _yd_ext.Popen = _LivePopen
+    _ff_call_orig = _yd_ext.FFmpegFD._call_downloader
+
+    def _ff_call(self, tmpfilename, info_dict):
+        worker = getattr(_LIVE_TL, 'worker', None)
+        if worker is None or not info_dict.get('is_live') or tmpfilename == '-':
+            return _ff_call_orig(self, tmpfilename, info_dict)
+        live = _LIVE_TL.ffmpeg = {'fd': self, 'tmp': tmpfilename, 'info': info_dict, 'worker': worker,
+                                  'stopped': False, 'proc': None}
+        try:
+            ret = _ff_call_orig(self, tmpfilename, info_dict)
+        finally:
+            _LIVE_TL.ffmpeg = None
+        if ret and live['stopped'] and os.path.isfile(tmpfilename) and os.path.getsize(tmpfilename):
+            return 0  # stopped on purpose: what was recorded is the result
+        return ret
+
+    _yd_ext.FFmpegFD._call_downloader = _ff_call
+    _dash_frags_orig = _yd_dash.DashSegmentsFD._get_fragments
+
+    def _dash_frags(self, fmt, ctx, extra_query):
+        frags = _dash_frags_orig(self, fmt, ctx, extra_query)
+        worker = getattr(_LIVE_TL, 'worker', None)
+        if worker is None or not ctx.get('live'):
+            return frags
+        key = fmt.get('id')
+
+        def until_stopped():
+            for f in frags:
+                if worker.live_should_stop(key):
+                    return
+                yield f
+        return until_stopped()
+
+    _yd_dash.DashSegmentsFD._get_fragments = _dash_frags
+except Exception:  # a future yt-dlp may reshape its downloaders: live recordings then stop the plain way
+    pass
+
+
+class _HeldLogger:
+    """Passes normal messages through but holds warnings and errors, so a check for whether a stream is live
+    yet doesn't count as a failure. replay() sends what was held on, as if it had never been held."""
+
+    def __init__(self, real, show_info=True):
+        self.real, self.show_info, self.held = real, show_info, []
+
+    def debug(self, msg):
+        if self.show_info:
+            self.real.debug(msg)
+
+    def info(self, msg):
+        if self.show_info:
+            self.real.info(msg)
+
+    def warning(self, msg):
+        self.held.append(('warning', msg))
+
+    def error(self, msg):
+        self.held.append(('error', msg))
+
+    @property
+    def errors(self):
+        return [m for k, m in self.held if k == 'error']
+
+    def replay(self):
+        for kind, msg in self.held:
+            getattr(self.real, kind)(msg)
+
+
 def _distribute_widths(specs, avail):
     """Column widths that fill `avail` px. specs: list of (col, ideal, minwidth, stretch).
     When there's room, slack goes to the stretch columns; when it's tight, columns shrink toward their
@@ -929,6 +1057,7 @@ def fit_tree_columns(tree, specs, padding=4):
 
 
 _PCT_RE = re.compile(r'(\d+(?:\.\d+)?)\s*%')
+LIVE_RED = '#d93025'  # the bar of a live recording, in both themes
 
 
 class TreeProgressBars:
@@ -1046,17 +1175,33 @@ class TreeProgressBars:
         except tk.TclError:
             pass
 
+    def _text_width(self, text, font):
+        if not hasattr(self, '_fonts'):
+            self._fonts = {}
+        f = self._fonts.get(font)
+        if f is None:
+            import tkinter.font as tkfont
+            f = self._fonts[font] = tkfont.Font(root=self.tree, font=font)
+        return f.measure(text)
+
     def _draw(self, iid, box, text, p, selected, faded):
         x, y, w, h = (int(v) for v in box)
-        m = _PCT_RE.search(text)
-        frac = min(1.0, max(0.0, float(m.group(1)) / 100)) if m else 0.0
-        label = m.group(0).replace(' ', '') if m else text  # "…" while the size is still unknown
+        live = text.startswith('● LIVE')
+        m = None if live else _PCT_RE.search(text)
+        frac = 1.0 if live else min(1.0, max(0.0, float(m.group(1)) / 100)) if m else 0.0
+        label = m.group(0).replace(' ', '') if m else text  # "…" while the size is still unknown, or "Waiting"
         bx, by = self.PAD_X, self.PAD_Y
         bw, bh = max(1, w - 2 * bx), max(1, h - 2 * by)
         fw = int(round(bw * frac))
+        font = ('Segoe UI', 8, 'bold')
+        if live:  # "● LIVE 1:02:03" in a narrow column: drop the dot, then the word, so the time always shows
+            for cand in (label, label[2:], label[7:]):
+                if self._text_width(cand, font) <= bw - 4:
+                    break
+            label = cand
         row_bg = p['select'] if selected else p['field']
-        fill = p['disabled'] if faded else p['accent']
-        on_fill = p['fg'] if faded else p['on_accent']
+        fill = p['disabled'] if faded else LIVE_RED if live else p['accent']
+        on_fill = p['fg'] if faded else '#ffffff' if live else p['on_accent']
         sig = (x, y, w, h, label, fw, row_bg, fill, on_fill, p['hover'], p['fg'])
         if iid not in self.shown:
             self.shown[iid] = self._make()
@@ -1065,7 +1210,6 @@ class TreeProgressBars:
             return
         if not old or old[:4] != sig[:4]:
             outer.place(in_=self.tree, x=x, y=y, width=w, height=h)
-        font = ('Segoe UI', 8, 'bold')
         outer.configure(background=row_bg)
         outer.delete('all')
         outer.create_rectangle(bx, by, bx + bw - 1, by + bh - 1, fill=p['hover'], outline=p['hover'])
@@ -1291,6 +1435,8 @@ DEFAULTS = {
     'skip_existing': True,
     'parallel': 3,
     'only_new': False,
+    'live_from_start': False,
+    'wait_live': True,
     'watch_clipboard': False,
     'clear_done': True,
     'clean_on_cancel': True,
@@ -1564,6 +1710,8 @@ def build_args(s):
         args += ['-r', s['rate_limit'].strip()]
     if s.get('only_new'):
         args += ['--download-archive', ARCHIVE_PATH]
+    if s.get('live_from_start'):
+        args += ['--live-from-start']
     if not s['skip_existing']:
         args += ['--force-overwrites']
     if s['extra_args'].strip():
@@ -1577,6 +1725,10 @@ _SKIP_EXISTS_RE = re.compile(r'^\[download\] (?P<path>.+?) has already been down
 
 class ItemCancelled(DownloadCancelled):
     """One item was cancelled from its right-click menu; the rest of the batch carries on."""
+
+    def __init__(self, msg=None, key=None):
+        super().__init__(msg)
+        self.key = key
 
 
 class GuiLogger:
@@ -1631,9 +1783,15 @@ class Worker(threading.Thread):
     """Runs downloads. `jobs` is a list of URLs, or of ('url', url, None) / ('entry', entry, extra) tuples
     (the latter is how failed playlist items are retried with their playlist numbering intact)."""
 
+    LIVE_RECHECK = (300, 20, 60)  # seconds between checks: scheduled later, due now, channel not live
+
     def __init__(self, jobs, args, q, parallel=1, args_whole=None, clip_confirmed=False, clean_on_cancel=True,
-                 format_overrides=None, item_picks=None):
+                 format_overrides=None, item_picks=None, wait_live=False):
         super().__init__(daemon=True)
+        self.wait_live = wait_live  # wait for scheduled streams and premieres instead of failing on them
+        self._live_keys = set()     # items being recorded live: Cancel stops them and keeps the recording
+        self._live_stopping = set()
+        self._live_sizes = {}       # item -> {format: bytes}: "from the start" records video and audio side by side
         self.item_picks = dict(item_picks or {})  # playlist link -> ids of the only items to download
         self._name_claims = ({}, threading.Lock())  # file name -> id, so two songs never share a name
         self.format_overrides = dict(format_overrides or {})  # link -> exact format for that link only
@@ -1675,6 +1833,16 @@ class Worker(threading.Thread):
         with self._lock:
             self.cancel_keys.add(key)
 
+    def live_should_stop(self, key):
+        """Called while a live stream records: True once the user has cancelled it (or the whole batch)."""
+        stop = self.cancel.is_set() or key in self.cancel_keys
+        if stop and key not in self._live_stopping:
+            with self._lock:
+                self._live_stopping.add(key)
+            self.q.put(('log', 'Stopping the live recording and keeping what was recorded so far…'))
+            self.q.put(('live_stopping', {'key': key}))
+        return stop
+
     def _track(self, key, *paths):
         paths = [p for p in paths if p]
         if paths:
@@ -1686,12 +1854,34 @@ class Worker(threading.Thread):
         key = info.get('id') or d.get('filename') or '?'
         # note every file this item writes, so a cancel can tidy them up
         self._track(key, d.get('tmpfilename'), d.get('filename'), info.get('_filename'), info.get('filepath'))
-        if self.cancel.is_set():
-            raise DownloadCancelled('Cancelled by user')
-        if key in self.cancel_keys:
-            raise ItemCancelled(f'Cancelled {info.get("title") or key}')
-        total = d.get('total_bytes') or d.get('total_bytes_estimate')
+        live = bool(info.get('is_live'))
+        if live:  # a cancelled live recording stops cleanly instead (see live_should_stop)
+            with self._lock:
+                self._live_keys.add(key)
+        else:
+            if self.cancel.is_set():
+                raise DownloadCancelled('Cancelled by user')
+            if key in self.cancel_keys:
+                raise ItemCancelled(f'Cancelled {info.get("title") or key}', key)
+        total = None if live else d.get('total_bytes') or d.get('total_bytes_estimate')
         done = d.get('downloaded_bytes') or 0
+        if live:
+            with self._lock:
+                sizes = self._live_sizes.setdefault(key, {})
+                sizes[info.get('format_id') or d.get('tmpfilename') or '?'] = done
+                done = sum(sizes.values())
+            self.q.put(('progress', {
+                'key': key, 'live': True,
+                'title': info.get('title') or os.path.basename(d.get('filename') or ''),
+                'url': info.get('webpage_url') or info.get('original_url'),
+                'status': d.get('status'),
+                'elapsed': d.get('elapsed'),
+                'size': human_bytes(done) if done else '',
+                'speed': (human_bytes(d['speed']) + '/s') if d.get('speed') else '',
+                'stopping': key in self._live_stopping,
+                'pct': None, 'eta': '', 'fragment': (None, None), 'format_id': info.get('format_id'),
+            }))
+            return
         self.q.put(('progress', {
             'key': key,
             'title': info.get('title') or os.path.basename(d.get('filename') or ''),
@@ -1713,10 +1903,12 @@ class Worker(threading.Thread):
                 self._finished.add(key)
         else:
             self._track(key, info.get('filepath'), info.get('_filename'))
-        if self.cancel.is_set():
+        if key in self._live_keys:
+            pass  # a stopped live recording is finished like any other download, so it is kept
+        elif self.cancel.is_set():
             raise DownloadCancelled('Cancelled by user')
-        if key in self.cancel_keys and not (d.get('status') == 'finished' and d.get('postprocessor') == 'MoveFiles'):
-            raise ItemCancelled(f'Cancelled {info.get("title") or key}')
+        elif key in self.cancel_keys and not (d.get('status') == 'finished' and d.get('postprocessor') == 'MoveFiles'):
+            raise ItemCancelled(f'Cancelled {info.get("title") or key}', key)
         if d.get('status') == 'started':
             self.q.put(('pp', {'key': key, 'title': info.get('title'), 'pp': d.get('postprocessor')}))
         elif d.get('status') == 'finished' and d.get('postprocessor') == 'MoveFiles':
@@ -1755,11 +1947,7 @@ class Worker(threading.Thread):
 
     def _expand(self, ydl, url):
         """Return (entries, info): playlist items as jobs, or info to process directly."""
-        info = ydl.extract_info(url, download=False, process=False)
-        for _ in range(10):  # follow redirect-style results (short links, channel -> videos tab)
-            if not info or info.get('_type') not in ('url', 'url_transparent'):
-                break
-            info = ydl.extract_info(info['url'], download=False, process=False, ie_key=info.get('ie_key'))
+        info = self._resolve_or_wait(ydl, url) if self.wait_live else self._resolve(ydl, url)
         if not info:
             return [], None
         if info.get('_type') not in ('playlist', 'multi_video') or ydl.params.get('lazy_playlist'):
@@ -1783,6 +1971,76 @@ class Worker(threading.Thread):
         for n, (idx, entry) in enumerate(zip(indices, entries), 1):
             jobs.append((dict(entry), {**common, 'playlist_index': idx, 'playlist_autonumber': n}))
         return jobs, None
+
+    @staticmethod
+    def _resolve(ydl, url):
+        info = ydl.extract_info(url, download=False, process=False)
+        for _ in range(10):  # follow redirect-style results (short links, channel -> videos tab)
+            if not info or info.get('_type') not in ('url', 'url_transparent'):
+                break
+            info = ydl.extract_info(info['url'], download=False, process=False, ie_key=info.get('ie_key'))
+        return info
+
+    def _resolve_or_wait(self, ydl, url):
+        """Like _resolve, but a stream or premiere that hasn't started yet (or a channel that isn't live) is
+        waited for: the row shows a countdown, and the link is checked again until it goes live."""
+        key, title, release, tries = url, None, None, 0
+        while True:
+            real = ydl.params.get('logger')
+            held = _HeldLogger(real, show_info=tries == 0)
+            saved = ydl.params.get('ignore_no_formats_error')
+            ydl.params.update(logger=held, ignore_no_formats_error=True)  # "starts in 2 hours" is not an error
+            try:
+                info, err = self._resolve(ydl, url), None
+            except Exception as e:
+                info, err = None, e
+            finally:
+                ydl.params['logger'] = real
+                ydl.params['ignore_no_formats_error'] = saved
+            tries += 1
+            upcoming = bool(info) and info.get('live_status') == 'is_upcoming' and not info.get('formats')
+            not_live = not info and any(_NOT_LIVE_RE.search(m) for m in held.errors + [str(err or '')])
+            if not (upcoming or not_live):
+                if tries > 1 and info:
+                    if key != url or info.get('id'):
+                        self.q.put(('live_now', {'old': key, 'key': info.get('id') or key,
+                                                 'title': info.get('title') or title}))
+                    self.q.put(('log', f'{info.get("title") or title or url} is live now — recording'))
+                if err is None and not held.errors and (not info or info.get('formats') or info.get('url')
+                                                        or info.get('_type') not in (None, 'video')):
+                    held.replay()
+                    return info
+                return self._resolve(ydl, url)  # an ordinary failure: let it fail and report the normal way
+            if info:
+                key = info.get('id') or key
+                title = info.get('title') or title
+                release = info.get('release_timestamp') or release
+            now = time.time()
+            far, soon, offline = self.LIVE_RECHECK
+            if upcoming and release and release > now + soon:
+                delay = min(release - now, far)  # look again at least every 5 minutes: schedules move
+            elif upcoming:
+                delay = soon                     # due any moment
+            else:
+                delay = offline                  # a channel that isn't live: check every minute
+            if tries == 1:
+                when = (f'starts {time.strftime("%a %H:%M", time.localtime(release))}' if release and release > now
+                        else 'not live yet')
+                self.q.put(('log', f'Waiting for {title or url} to go live ({when}). '
+                                   'Cancel it from its right-click menu to stop waiting.'))
+            end = now + delay
+            while True:
+                if self.cancel.is_set():
+                    raise DownloadCancelled('Cancelled by user')
+                if key in self.cancel_keys or url in self.cancel_keys:
+                    raise ItemCancelled(f'Stopped waiting for {title or url}', key)
+                left = end - time.time()
+                if left <= 0:
+                    break
+                self.q.put(('waiting', {'key': key, 'old': url, 'title': title or url, 'url': url,
+                                        'starts_in': (release - time.time()) if release else None,
+                                        'check_in': left}))
+                self.cancel.wait(min(1, left))
 
     def _run_jobs(self, base_opts):
         jobs = queue.Queue()
@@ -1835,6 +2093,7 @@ class Worker(threading.Thread):
             self.q.put(('item_failed', {'key': key, 'title': title, 'url': url, 'job': (kind, item, extra)}))
 
         def worker():
+            _LIVE_TL.worker = self
             try:
                 ydl = make_ydl(dict(base_opts))
                 ydl._grabbit_claims = self._name_claims
@@ -1922,8 +2181,8 @@ class Worker(threading.Thread):
                         if getattr(self._tl, 'errors', 0) > before:
                             failed(kind, item, extra, info)
                         finish_one()
-                    except ItemCancelled:
-                        key = (info or {}).get('id') if kind == 'url' else item.get('id')
+                    except ItemCancelled as e:
+                        key = getattr(e, 'key', None) or ((info or {}).get('id') if kind == 'url' else item.get('id'))
                         root = item if kind == 'url' else self._root.get(id(item))
                         with self._lock:
                             if root:
@@ -5363,6 +5622,10 @@ class App(tk.Tk):
         ttk.Checkbutton(left, text='Pick items when adding a playlist', variable=self.pick_playlist_items).pack(
             anchor='w')
         ttk.Checkbutton(left, text='Minimize to the tray', variable=self.tray_on_minimize).pack(anchor='w')
+        ttk.Checkbutton(left, text='Record live streams from the start', variable=self.live_from_start).pack(
+            anchor='w')
+        ttk.Checkbutton(left, text="Wait for streams that haven't started", variable=self.wait_live).pack(
+            anchor='w')
 
         ttk.Label(right, text='Concurrent Download Limit').grid(row=0, column=0, sticky='w')
         ttk.Spinbox(right, from_=1, to=10, textvariable=self.parallel, width=4, state='readonly', wrap=False).grid(
@@ -5741,7 +6004,8 @@ class App(tk.Tk):
         self.worker = Worker(urls, args, self.q, parallel=n, args_whole=args_whole, clip_confirmed=clip_confirmed,
                              clean_on_cancel=s.get('clean_on_cancel', True),
                              format_overrides={u: f for u, f in self.format_overrides.items() if u in urls},
-                             item_picks={u: set(ids) for u, ids in self.item_picks.items() if u in urls})
+                             item_picks={u: set(ids) for u, ids in self.item_picks.items() if u in urls},
+                             wait_live=bool(s.get('wait_live', True)))
         self.worker.start()
         if not jobs:  # a new batch (retries are re-runs of this one): remember it until it finishes
             save_pending('batch', urls, self.format_overrides, self.item_picks)
@@ -5892,9 +6156,13 @@ class App(tk.Tk):
         m.add_separator()
         m.add_command(label=f'Retry ({len(failed)})' if many else 'Retry', command=lambda: self._retry(failed),
                       state='normal' if failed and not self._busy() else 'disabled')
-        active = [i for i in sel if self._busy() and self.tree.set(i, 'status') in
-                  ('Queued', 'Starting', 'Downloading', 'Downloaded') or self.tree.set(i, 'status').startswith('Processing')]
-        m.add_command(label=f'Cancel download ({len(active)})' if many else 'Cancel download',
+        active = [i for i in sel if self._busy() and (self.tree.set(i, 'status') in
+                  ('Queued', 'Starting', 'Downloading', 'Downloaded', 'Recording live')
+                  or self.tree.set(i, 'status').startswith(('Processing', 'Waiting')))]
+        st = self.tree.set(iid, 'status')
+        cancel_label = ('Stop recording and keep it' if st == 'Recording live' else
+                        'Stop waiting' if st.startswith('Waiting') else 'Cancel download')
+        m.add_command(label=f'Cancel download ({len(active)})' if many else cancel_label,
                       command=lambda: self._cancel_rows(active), state='normal' if active else 'disabled')
         m.add_command(label='Remove from list', command=lambda: self._remove_rows(sel))
         try:
@@ -6085,6 +6353,8 @@ class App(tk.Tk):
         self.rate_limit = tk.StringVar()
         self.parallel = tk.IntVar()
         self.only_new = tk.BooleanVar()
+        self.live_from_start = tk.BooleanVar()
+        self.wait_live = tk.BooleanVar()
         self.clean_on_cancel = tk.BooleanVar()
         self.go_easy_youtube = tk.BooleanVar()
         self.pick_playlist_items = tk.BooleanVar()
@@ -6346,6 +6616,43 @@ class App(tk.Tk):
                     if data['total'] > 1 or data['done']:
                         self.progress['value'] = data['done'] / max(1, data['total']) * 100
                         self.status.set(f"Downloading… {data['done']} of {data['total']} done")
+                elif kind == 'waiting':
+                    old, key = data['old'], data['key']
+                    if key != old and old in self.rows and key not in self.rows:
+                        self.rows[key] = self.rows.pop(old)
+                    iid = self._row(key, data['title'])
+                    if data.get('url'):
+                        self.row_urls.setdefault(iid, data['url'])
+                    starts = data.get('starts_in')
+                    self.tree.set(iid, 'progress', 'Waiting')
+                    self.tree.set(iid, 'size', '')
+                    self.tree.set(iid, 'speed', '')
+                    self.tree.set(iid, 'eta', _clock(starts) if starts and starts > 0 else '')
+                    if self.tree.set(iid, 'status') != 'Cancelling…':
+                        self.tree.set(iid, 'status', f'Waiting – starts in {_clock(starts)}' if starts and starts > 0
+                                      else f'Waiting – checking again in {_clock(data["check_in"])}')
+                elif kind == 'live_now':
+                    old, key = data['old'], data['key']
+                    if key != old and old in self.rows and key not in self.rows:
+                        self.rows[key] = self.rows.pop(old)
+                    iid = self._row(key, data.get('title'))
+                    self.tree.set(iid, 'progress', '')
+                    self.tree.set(iid, 'eta', '')
+                    self.tree.set(iid, 'status', 'Starting')
+                elif kind == 'live_stopping':
+                    iid = self.rows.get(data['key'])
+                    if iid:
+                        self.tree.set(iid, 'status', 'Stopping – keeping the recording')
+                elif kind == 'progress' and data.get('live') and data['status'] == 'downloading':
+                    iid = self._row(data['key'], data['title'])
+                    if data.get('url'):
+                        self.row_urls[iid] = data['url']
+                    self.tree.set(iid, 'progress', f'● LIVE {_clock(data.get("elapsed"))}')
+                    self.tree.set(iid, 'size', data['size'])
+                    self.tree.set(iid, 'speed', data['speed'])
+                    self.tree.set(iid, 'eta', '')
+                    self.tree.set(iid, 'status', 'Stopping – keeping the recording' if data.get('stopping')
+                                  else 'Recording live')
                 elif kind == 'progress':
                     iid = self._row(data['key'], data['title'])
                     if data.get('url'):
