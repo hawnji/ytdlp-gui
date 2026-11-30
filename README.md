@@ -14,6 +14,11 @@ A desktop downloader for Windows built on [yt-dlp](https://github.com/yt-dlp/yt-
 - Convert files on your computer (pull the audio out of a video, change formats)
 - Clipboard watching, drag and drop, dark mode, tray notifications, automatic updates
 
+## Screenshots
+![Grabbit in light mode: settings sidebar on the left, downloads in progress on the right](docs/screenshot-light.png)
+
+![Grabbit in dark mode, recording a live stream while other downloads run](docs/screenshot-dark.png)
+
 ## Get it
 Download **Grabbit-windows.zip** from the [Releases](../../releases/latest) page, unzip it and run **Grabbit.exe**. Keep `ffmpeg.exe`, `ffprobe.exe` and `deno.exe` next to it.
 
