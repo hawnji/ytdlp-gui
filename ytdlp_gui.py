@@ -945,6 +945,7 @@ def make_ydl(opts):
         ydl._ies = {key: ydl._ies.pop(key), **ydl._ies}
     _fallback_from_now(ydl)
     ydl.add_post_processor(RelayClipsPP(ydl), when='before_dl')
+    ydl.add_post_processor(PlanSizesPP(ydl), when='before_dl')
     ydl.add_post_processor(DupeNamePP(ydl), when='video')
     return ydl
 
@@ -1705,6 +1706,64 @@ class RateMeter:
         return self.shown
 
 
+class SizeTracker:
+    """A steady total size for one item.
+
+    yt-dlp reports a size for each part on its own, so the shown size dropped when the audio part followed the
+    video part. For streams that come in fragments it only guesses (from the fragments so far), and the guess
+    changes with every fragment. This adds the parts up front (from the sizes the site lists for the chosen
+    formats), uses the exact size of a part as soon as it is known, and only lets a guess move the shown
+    size when it changes by more than a few percent. Guesses are shown with a "~".
+    """
+
+    STEADY = 0.05   # near the end a guess has to move the total by more than this (5%) to change what is shown,
+    EARLY = 0.20    # and at the start by this much more (25% in all)
+    WARMUP = 0.15   # trust yt-dlp's guess over the site's once this much of the part is in
+
+    def __init__(self, planned=None):
+        # part -> {'done': bytes so far, 'total': size or None, 'exact': bool, 'finished': bool}
+        self.plan = planned
+        self.parts = {}
+        for p in planned or ():
+            size, approx = p.get('size'), p.get('approx')
+            self.parts[p['id']] = {'done': 0, 'total': size or approx or None, 'exact': bool(size),
+                                   'finished': False}
+        self.shown = None
+
+    def update(self, part, done, total=None, estimate=None, finished=False):
+        """Feed one progress report for a part; returns (done, total, exact, all_finished) for the whole item."""
+        p = self.parts.setdefault(part, {'done': 0, 'total': None, 'exact': False, 'finished': False})
+        p['done'] = done or 0
+        if finished:
+            p['finished'] = True
+            p['total'], p['exact'] = (total or p['done'] or p['total']), True
+        elif total:
+            p['total'], p['exact'] = total, True
+        elif not p['exact'] and estimate and (not p['total'] or p['done'] >= self.WARMUP * estimate):
+            p['total'] = estimate  # early guesses from the first few fragments are wild: keep the site's guess
+        if p['total'] and p['total'] < p['done']:
+            p['total'] = p['done']
+        all_done = sum(q['done'] for q in self.parts.values())
+        known = [q['total'] for q in self.parts.values() if q['total']]
+        whole = sum(known) if known else None  # a part not yet sized (often the small audio) is left out
+        exact = whole is not None and all(q['exact'] and q['total'] for q in self.parts.values())
+        if whole is None:
+            self.shown = None
+        else:
+            # guesses get better as more comes in, so early on only a big change moves the shown size
+            steady = self.STEADY + self.EARLY * max(0.0, 1 - all_done / whole)
+            if exact or self.shown is None or self.shown < all_done or abs(whole - self.shown) > steady * self.shown:
+                self.shown = whole
+        shown = max(self.shown, all_done) if self.shown else None
+        return all_done, shown, exact, all(q['finished'] for q in self.parts.values())
+
+    @staticmethod
+    def text(total, exact):
+        if not total:
+            return ''
+        return human_bytes(total) if exact else f'~{human_bytes(total)}'
+
+
 def open_path(path):
     try:
         if sys.platform.startswith('win'):
@@ -1948,6 +2007,7 @@ class Worker(threading.Thread):
         self._live_stopping = set()
         self._live_sizes = {}       # item -> {format: bytes}: "from the start" records video and audio side by side
         self._meters = {}           # item -> RateMeter: steady speed and ETA across fragments and parts
+        self._sizes = {}            # item -> SizeTracker: steady total size across fragments and parts
         # links added with Download while the batch runs go into the same queue (see add_jobs)
         self._queue = queue.Queue()
         self._jobs_lock = threading.Lock()
@@ -2092,17 +2152,25 @@ class Worker(threading.Thread):
                 'thumb': info.get('thumbnail') or _pick_thumb(info.get('thumbnails')),
             }))
             return
+        status = d.get('status')
         with self._lock:
+            sizes, plan = self._sizes.get(key), info.get('grabbit_parts')
+            if sizes is None or (plan is not None and sizes.plan is not plan):  # a new try starts afresh
+                sizes = self._sizes[key] = SizeTracker(plan)
+            done, total, exact, all_finished = sizes.update(
+                info.get('format_id') or d.get('tmpfilename') or '?', done, d.get('total_bytes'),
+                d.get('total_bytes_estimate'), finished=status == 'finished')
             speed, eta = self._meters.setdefault(key, RateMeter()).update(
-                info.get('format_id') or d.get('tmpfilename'), done, total,
-                hint_speed=d.get('speed'), hint_eta=d.get('eta'))
+                'item', done, total, hint_speed=d.get('speed'), hint_eta=d.get('eta'))
+        if status == 'finished' and not all_finished:
+            status = 'downloading'  # the video part is done but the audio part is still to come
         self.q.put(('progress', {
             'key': key,
             'title': info.get('title') or os.path.basename(d.get('filename') or ''),
             'url': info.get('webpage_url') or info.get('original_url'),
-            'status': d.get('status'),
-            'pct': (done / total * 100) if total else None,
-            'size': human_bytes(total),
+            'status': status,
+            'pct': min(100.0, done / total * 100) if total else None,
+            'size': SizeTracker.text(total, exact),
             'speed': speed,
             'eta': eta,
             'fragment': (d.get('fragment_index'), d.get('fragment_count')),
@@ -2809,6 +2877,17 @@ class DupeNamePP(PostProcessor):
                 self.to_screen(f'"{os.path.basename(fn)}" is already used by a different song — saving this one as '
                                f'"{os.path.basename(new)}"')
                 break
+        return [], info
+
+
+class PlanSizesPP(PostProcessor):
+    """Right before a download, note the size of every part it will fetch (video and audio are separate
+    downloads), so the downloads list can show the whole size from the start instead of one part at a time."""
+
+    def run(self, info):
+        parts = info.get('requested_formats') or [info]
+        info['grabbit_parts'] = [{'id': f.get('format_id') or '?', 'size': f.get('filesize'),
+                                  'approx': f.get('filesize_approx')} for f in parts]
         return [], info
 
 
@@ -7462,6 +7541,8 @@ class App(tk.Tk):
                     elif st == 'finished':
                         # keep the speed showing: the audio part often follows the video part straight away
                         self.tree.set(iid, 'progress', '100%')
+                        if data['size']:
+                            self.tree.set(iid, 'size', data['size'])
                         self.tree.set(iid, 'eta', '')
                         self.tree.set(iid, 'status', 'Downloaded')
                     elif st == 'error':
