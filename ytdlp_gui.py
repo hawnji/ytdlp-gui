@@ -867,11 +867,203 @@ except Exception:  # a future yt-dlp may move KickVODIE; then skip the Kick reco
     _KICK_EXTRACTORS = ()
 
 
+# ----- Kick: keep following the VOD Kick is saving while the stream is live -----
+# Kick serves the in-progress VOD as a playlist that ends where the recording is right now, so ffmpeg read it as a
+# finished video and stopped there: only the part already streamed was saved. KickFollowFD records that VOD from
+# its first segment, then keeps asking Kick for the playlist again and adds each new segment until the stream
+# ends. If Kick doesn't add to the VOD while the stream is live, it carries on from the live feed instead.
+KICK_FOLLOW_PROTOCOL = 'm3u8_kick_follow'  # starts with m3u8 so yt-dlp remuxes the result to a proper mp4
+_KICK_MAP_RE = re.compile(r'URI="([^"]+)"')
+
+
+def kick_parse_playlist(doc, base):
+    """(segment URLs in order, has #EXT-X-ENDLIST, init-segment URL or None, encrypted?) of an HLS media
+    playlist."""
+    segs, init, ended, encrypted = [], None, False, False
+    for line in doc.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        if line.startswith('#'):
+            if line.startswith('#EXT-X-ENDLIST'):
+                ended = True
+            elif line.startswith('#EXT-X-MAP') and init is None:
+                m = _KICK_MAP_RE.search(line)
+                init = m and urllib.parse.urljoin(base, m.group(1))
+            elif line.startswith('#EXT-X-KEY') and 'METHOD=NONE' not in line:
+                encrypted = True
+            continue
+        segs.append(urllib.parse.urljoin(base, line))
+    return segs, ended, init, encrypted
+
+
+def _kick_seg_id(url):
+    """A segment's identity across playlist reloads: its path (the query holds tokens that can change)."""
+    return urllib.parse.urlsplit(url).path
+
+
+try:
+    import yt_dlp.downloader as _yd_downloader
+    from concurrent.futures import ThreadPoolExecutor
+    from yt_dlp.downloader.common import FileDownloader
+    from yt_dlp.networking import Request as _YdRequest
+
+    class KickFollowFD(FileDownloader):
+        FD_NAME = 'kickfollow'
+        POLL = 5               # seconds between playlist checks once caught up
+        OFFLINE_CHECK = 45     # nothing new for this long: ask Kick whether the channel is still live
+        STALE_NEW = 60         # the VOD never grew: switch to the live feed after this long
+        STALE_GROWING = 300    # the VOD grew before: wait this long for more before switching / ending
+
+        def real_download(self, filename, info_dict):
+            opts = info_dict.get('downloader_options') or {}
+            self._headers = {**KICK_HEADERS, **(info_dict.get('http_headers') or {})}
+            self._worker = getattr(_LIVE_TL, 'worker', None)
+            self._key, self._info, self._filename = info_dict.get('id'), info_dict, filename
+            self._tmp = self.temp_name(filename)
+            self._start = self._last_t = time.time()
+            self._bytes = self._last_b = 0
+            self._seen = set()
+            self.to_screen('[kick] Recording from the start of the stream, then following it live')
+            with open(self._tmp, 'wb') as out:
+                self._out = out
+                result = self._follow(info_dict['url'], opts, vod=True)
+                if result == 'switch':
+                    if opts.get('kick_live_url'):
+                        self.report_warning('Kick is not adding to this VOD while the stream is live, so the rest '
+                                            'is recorded from the live feed (a few seconds at the switch may be '
+                                            'missing)')
+                        self._follow(opts['kick_live_url'], opts, vod=False)
+                    else:
+                        self.report_warning('Kick stopped adding to this VOD; keeping what was recorded')
+            if not self._bytes:
+                os.remove(self._tmp)
+                self.report_error('Nothing could be recorded from Kick')
+                return False
+            self.try_rename(self._tmp, filename)
+            self._hook_progress({'status': 'finished', 'downloaded_bytes': self._bytes, 'total_bytes': self._bytes,
+                                 'filename': filename, 'elapsed': time.time() - self._start}, info_dict)
+            return True
+
+        # -- the follow loop --
+        def _follow(self, url, opts, vod):
+            """Write every new segment of the playlist at url, again and again. Returns 'stopped' (the user
+            stopped it), 'ended' (the stream is over) or 'switch' (the VOD stopped growing but the channel is
+            still live)."""
+            last_new = last_check = time.time()
+            grew, first, last_call = False, True, False
+            while True:
+                if self._stop_asked():
+                    return 'stopped'
+                doc = self._get_text(url)
+                ended = False
+                if doc is not None:
+                    segs, ended, init, encrypted = kick_parse_playlist(doc, url)
+                    if encrypted:
+                        self.report_warning('This Kick video is encrypted; it cannot be followed live')
+                        return 'ended'
+                    if init and not self._bytes and not self._write_segments([init]):
+                        return 'stopped'
+                    new = [s for s in segs if _kick_seg_id(s) not in self._seen]
+                    if new:
+                        grew = grew or not first
+                        if not self._write_segments(new):
+                            return 'stopped'
+                        last_new = time.time()
+                    first = False
+                if last_call or (ended and not vod):
+                    return 'ended'
+                now = time.time()
+                idle = now - last_new
+                if idle >= self.OFFLINE_CHECK and now - last_check >= self.OFFLINE_CHECK:
+                    last_check = now
+                    if not self._channel_live(opts.get('kick_slug')):
+                        last_call = True  # one more look for the last segments, then done
+                        continue
+                if idle >= (self.STALE_NEW if vod and not grew else self.STALE_GROWING):
+                    return 'switch' if vod else 'ended'
+                for _ in range(self.POLL):
+                    if self._stop_asked():
+                        return 'stopped'
+                    self._progress()
+                    time.sleep(1)
+
+        def _write_segments(self, urls):
+            """Download urls (a few at a time) and append them in order. False if the user stopped it."""
+            n = max(1, min(int(self.params.get('concurrent_fragment_downloads') or 1), 8)) * 2
+            with ThreadPoolExecutor(max_workers=max(1, n // 2)) as pool:
+                for i in range(0, len(urls), n):
+                    if self._stop_asked():
+                        return False
+                    batch = urls[i:i + n]
+                    for url, data in zip(batch, pool.map(self._get_bytes, batch)):
+                        self._seen.add(_kick_seg_id(url))
+                        if data is None:
+                            self.report_warning(f'Skipped a piece of the Kick video that would not download: {url}')
+                            continue
+                        self._out.write(data)
+                        self._bytes += len(data)
+                    self._out.flush()
+                    self._progress()
+            return True
+
+        # -- helpers --
+        def _stop_asked(self):
+            return bool(self._worker and self._worker.live_should_stop(self._key))
+
+        def _progress(self):
+            now = time.time()
+            speed = max(0, self._bytes - self._last_b) / max(0.001, now - self._last_t)
+            self._last_b, self._last_t = self._bytes, now
+            try:
+                self._hook_progress({'status': 'downloading', 'downloaded_bytes': self._bytes,
+                                     'elapsed': now - self._start, 'speed': speed, 'tmpfilename': self._tmp,
+                                     'filename': self._filename}, self._info)
+            except Exception:
+                pass
+
+        def _get(self, url, tries=3):
+            for attempt in range(tries):
+                try:
+                    with self.ydl.urlopen(_YdRequest(url, headers=self._headers)) as resp:
+                        return resp.read()
+                except Exception as e:
+                    if attempt == tries - 1:
+                        self.to_screen(f'[kick] {e}')
+                    else:
+                        time.sleep(1 + attempt)
+            return None
+
+        def _get_bytes(self, url):
+            return self._get(url)
+
+        def _get_text(self, url):
+            data = self._get(url, tries=2)
+            return None if data is None else data.decode('utf-8', 'replace')
+
+        def _channel_live(self, slug):
+            """False only when Kick says the channel is no longer live (unknown counts as live)."""
+            if not slug:
+                return True
+            try:
+                ie = self.ydl.get_info_extractor('KickLiveFromStart')
+                data = ie._call_api(f'v2/channels/{slug}', slug, note=False, fatal=False)
+            except Exception:
+                return True
+            if not isinstance(data, dict):
+                return True
+            return bool(traverse_obj(data, ('livestream', {dict})))
+
+    _yd_downloader.PROTOCOL_MAP[KICK_FOLLOW_PROTOCOL] = KickFollowFD
+except Exception:  # a future yt-dlp may reshape its downloaders: Kick then can't follow the VOD live
+    KickFollowFD = None
+
+
 # ----- Kick: record a live stream from the start -----
 # yt-dlp can only rewind a Kick live feed a few seconds. But while a channel is live, Kick is already saving the
 # stream as a VOD (listed on the channel's Videos page and marked live). With "Record live from start" on, Grabbit
-# finds that in-progress VOD and has ffmpeg read it from its first segment, then keep following it until the stream
-# ends. (yt-dlp does the same for Twitch.) No such VOD (the streamer turned VODs off) -> recorded from now.
+# finds that in-progress VOD, records it from its first segment, then keeps following it until the stream ends
+# (KickFollowFD above). No such VOD (the streamer turned VODs off) -> recorded from now.
 try:
     from yt_dlp.extractor.kick import KickIE
 
@@ -891,9 +1083,18 @@ try:
                 vod = None
             if not vod:
                 return live
+            live_fmts = [f for f in live.get('formats') or [] if f.get('url')]
             for f in vod['formats']:
-                f.setdefault('downloader_options', {}).update({'ffmpeg_args': ['-live_start_index', '0']})
                 f['is_from_start'] = True
+                if KickFollowFD is None:  # can't follow it ourselves: let ffmpeg read it
+                    f.setdefault('downloader_options', {}).update({'ffmpeg_args': ['-live_start_index', '0']})
+                    continue
+                same = [lf for lf in live_fmts if lf.get('height') and lf.get('height') == f.get('height')]
+                biggest = max(live_fmts, key=lambda lf: lf.get('height') or 0, default={})
+                f['protocol'] = KICK_FOLLOW_PROTOCOL
+                f.setdefault('downloader_options', {}).update({
+                    'kick_slug': live.get('uploader_id'),
+                    'kick_live_url': (same[0] if same else biggest).get('url')})
             return {**live, 'formats': vod['formats'], 'is_live': True}
 
         def _live_vod(self, live):
