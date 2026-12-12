@@ -168,8 +168,8 @@ def _suno_headers(ydl, token=None):
     h = dict(_SUNO_HEADERS)
     if token:
         if not getattr(ydl, '_suno_device', None):
-            ydl._suno_device = next((c.value for c in ydl.cookiejar if c.name == 'ajs_anonymous_id'
-                                     and 'suno' in c.domain), None) or str(uuid.uuid4())
+            jar = {c.name: c.value for c in ydl.cookiejar if 'suno' in c.domain and c.value}
+            ydl._suno_device = jar.get('suno_device_id') or jar.get('ajs_anonymous_id') or str(uuid.uuid4())
         stamp = base64.b64encode(json.dumps({'timestamp': int(time.time() * 1000)}).encode()).decode()
         h.update({'Authorization': f'Bearer {token}', 'device-id': ydl._suno_device.strip('"%22'),
                   'browser-token': json.dumps({'token': stamp})})
@@ -208,36 +208,86 @@ def _http_urls(obj):
             yield cur
 
 
-def suno_download_link(ie, song_id, token, fmt='mp3'):
-    """Ask Suno for a download link the way its Download button does. (url, extra headers) or (None, None)."""
+def _suno_downloads_left(ie, token):
+    """How many downloads the Suno plan has left, as text for error messages, or ''."""
+    info = suno_api(ie, '/api/billing/info/', 'billing', 'Checking your Suno downloads left', token) or {}
+    u = info.get('download_usage') or {}
+    if not u:
+        return ''
+    left = (max(0, (int_or_none(u.get('current_period_downloads_limit')) or 0)
+                - (int_or_none(u.get('current_period_downloads_used')) or 0))
+            + (int_or_none(u.get('additional_download_remaining')) or 0))
+    return f' (your Suno plan has {left} download{"" if left == 1 else "s"} left this period)'
+
+
+def suno_download_link(ie, song_id, token, fmt='mp3', clip=None):
+    """Get the song the way suno.com's Download button does: unlock it for download (the first download of a
+    song uses one download from the Suno plan; songs already unlocked don't), then wait while Suno prepares
+    the file and hands over a link. (url, extra headers) or (None, None)."""
     ydl = ie._downloader
     trail = ydl.__dict__.setdefault('_suno_trail', [])
+    clip = clip or {}
+    if clip.get('download_disabled_reason'):
+        trail.append(f'download button: Suno has downloads turned off for this song '
+                     f'({str(clip["download_disabled_reason"])[:60]})')
+        return None, None
+    unlocked = clip.get('is_download_unlocked') is True
     for host in reversed(_SUNO_STUDIO):
+        name = host[8:].split('.')[0]
         url = f'{host}/api/download/clip/{song_id}'
-        h = _suno_headers(ydl, token)
-        try:
-            urlh = ie._request_webpage(url, song_id, f'Asking Suno for a download link ({fmt})', query={'format': fmt},
-                                       headers=h, expected_status=lambda _: True, impersonate=True)
-        except Exception as e:
-            trail.append(f'download button ({host[8:].split(".")[0]}): {str(e).split(": ", 1)[-1][:60]}')
-            continue
-        ctype = (urlh.headers.get('Content-Type') or '').lower()
-        if urlh.status < 400 and ('audio' in ctype or 'octet-stream' in ctype or 'video' in ctype):
-            final = urlh.url
+        deadline = time.time() + 90
+        tries = 0
+        while True:
+            tries += 1
+            token = suno_token(ie) or token  # login tokens only last about a minute, so refresh while waiting
+            h = _suno_headers(ydl, token)
+            note = ('Asking Suno for a download link' if tries == 1
+                    else 'Waiting for Suno to prepare the file') + f' ({fmt})'
+            try:
+                urlh = ie._request_webpage(url, song_id, note, query={'format': fmt}, headers=h,
+                                           expected_status=lambda _: True, impersonate=True)
+            except Exception as e:
+                trail.append(f'download button ({name}): {str(e).split(": ", 1)[-1][:60]}')
+                break
+            ctype = (urlh.headers.get('Content-Type') or '').lower()
+            if urlh.status < 400 and ('audio' in ctype or 'octet-stream' in ctype or 'video' in ctype):
+                final = urlh.url
+                urlh.close()
+                # if Suno streamed the file itself, the download needs the same login headers
+                return final, (h if 'suno.com/api/' in final else {})
+            body = urlh.read(200_000).decode('utf-8', 'replace')
             urlh.close()
-            # if Suno streamed the file itself, the download needs the same login headers
-            return final, (h if 'suno.com/api/' in final else {})
-        body = urlh.read(200_000).decode('utf-8', 'replace')
-        urlh.close()
-        try:
-            res = json.loads(body)
-        except ValueError:
-            res = None
-        link = next((u for u in _http_urls(res) if 'forbidden' not in u), None) if urlh.status < 400 else None
-        if link:
-            return link, {}
-        trail.append(f'download button ({host[8:].split(".")[0]}): HTTP {urlh.status}'
-                     + (f' {str(res.get("detail"))[:60]}' if isinstance(res, dict) and res.get('detail') else ''))
+            try:
+                res = json.loads(body)
+            except ValueError:
+                res = None
+            res = res if isinstance(res, dict) else {}
+            status = str(res.get('status') or '').lower()
+            link = url_or_none(res.get('download_url'))
+            if urlh.status < 400 and link and (status in ('', 'ready', 'complete') or res.get('ok') is True):
+                if 'forbidden' not in link:
+                    return link, {}
+            if urlh.status < 400 and status not in ('ready', 'error') and res.get('ok') is not False \
+                    and unlocked and time.time() < deadline:
+                time.sleep(3)  # Suno is still preparing the file
+                continue
+            if urlh.status < 500 and not unlocked:
+                # not unlocked for download yet: press "Download" the way suno.com does, then ask again
+                unlocked = True
+                auth = suno_api(ie, '/api/download/authorize', song_id, 'Unlocking the song for download',
+                                token, json_body={'item_id': song_id, 'item_type': 'clip'}, hosts=[host])
+                if auth and auth.get('ok') is True:
+                    trail.append('unlocked the song for download')
+                    continue
+                why = (auth or {}).get('detail') or (auth or {}).get('message') or (auth or {}).get('reason')
+                trail.append(f'download button ({name}): Suno would not unlock the song for download'
+                             + (f' ({str(why)[:80]})' if why else '') + _suno_downloads_left(ie, token))
+                return None, None
+            trail.append(f'download button ({name}): HTTP {urlh.status}'
+                         + (f' {status}' if status else '')
+                         + (' (timed out while Suno prepared the file)' if time.time() >= deadline else '')
+                         + (f' {str(res.get("detail"))[:60]}' if res.get('detail') else ''))
+            break
     return None, None
 
 
@@ -293,7 +343,7 @@ class SunoIE(InfoExtractor):
                            else 'missing'))
                 got = got or found or {}
                 if not playable(got):
-                    link, link_headers = suno_download_link(self, song_id, token)
+                    link, link_headers = suno_download_link(self, song_id, token, clip=got)
                     if link:
                         got = {**got, 'audio_url': link, '_headers': link_headers}
                 clip = got if got.get('title') or playable(got) else clip
