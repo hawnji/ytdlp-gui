@@ -1182,8 +1182,224 @@ def kick_pick_live_vod(videos, started=None):
     return best[1] if best else None
 
 
+# ----- Chaturbate: fetch the stream the way a browser does -----
+# Since 11 Dec 2026 Chaturbate's stream servers (live.mmcdn.com) answer 403 Forbidden to anything that doesn't
+# connect like a real browser (its TLS fingerprint): yt-dlp's plain m3u8 request and FFmpeg are both refused. So
+# Grabbit fetches the playlists through curl_cffi's browser impersonation and records the stream itself: the
+# video and the (separate) audio playlist are followed side by side, and FFmpeg only joins the two files at the end.
+CB_FOLLOW_PROTOCOL = 'm3u8_cb_follow'  # starts with m3u8 so yt-dlp treats the result like a recorded HLS stream
+CB_HEADERS = {'Origin': 'https://chaturbate.com', 'Referer': 'https://chaturbate.com/'}
+CB_BLOCKED_HELP = ('Chaturbate refused the stream (403 Forbidden) even when Grabbit connected like a browser. '
+                   'Chaturbate blocks some countries and US states, so a VPN to another region may help. If the room '
+                   'plays in your browser, try again in a minute, or update Grabbit when a newer build is out.')
+
+
+def cb_pair_formats(formats):
+    """Chaturbate keeps the audio in its own playlist. Give each video-only format the best audio playlist (in
+    downloader_options), so one format records both; formats that already have audio stay as they are."""
+    audio = max((f for f in formats if f.get('vcodec') == 'none' and f.get('url')),
+                key=lambda f: f.get('tbr') or f.get('abr') or 0, default=None)
+    out = []
+    for f in formats:
+        if f.get('vcodec') == 'none':
+            continue
+        f = dict(f)
+        if f.get('acodec') == 'none' and audio:
+            f['acodec'] = audio.get('acodec') or 'aac'
+            f['tbr'] = (f.get('tbr') or 0) + (audio.get('tbr') or audio.get('abr') or 0) or None
+            f.setdefault('downloader_options', {})['cb_audio_url'] = audio['url']
+        out.append(f)
+    return out or formats
+
+
+try:
+    from yt_dlp.extractor.chaturbate import ChaturbateIE
+    from yt_dlp.networking.impersonate import ImpersonateTarget
+
+    class ChaturbateImpersonateIE(ChaturbateIE):
+        IE_NAME = 'chaturbate:browser'
+        _VALID_URL = ChaturbateIE._VALID_URL
+
+        def _extract_m3u8_formats(self, m3u8_url, video_id, *args, **kwargs):
+            # yt-dlp's Chaturbate code asks for the playlist without impersonation, which Chaturbate now refuses
+            headers = {**CB_HEADERS, **(kwargs.pop('headers', None) or {})}
+            fatal = kwargs.get('fatal', True)
+            try:
+                res = self._request_webpage(m3u8_url, video_id, note='Downloading m3u8 information (as a browser)',
+                                            headers=headers, impersonate=True)
+            except ExtractorError as e:
+                status = getattr(e.cause, 'status', None)
+                if status == 403:
+                    if fatal:
+                        raise ExtractorError(CB_BLOCKED_HELP, expected=True)
+                    self.report_warning(CB_BLOCKED_HELP)
+                    return []
+                if fatal:
+                    raise
+                self.report_warning(f'Failed to download m3u8 information: {e.orig_msg}')
+                return []
+            doc = res.read().decode('utf-8', 'replace')
+            kwargs.pop('fatal', None)
+            kwargs.pop('note', None)
+            kwargs.pop('errnote', None)
+            kwargs.pop('live', None)
+            m3u8_id = kwargs.pop('m3u8_id', None)
+            ext = args[0] if args else kwargs.pop('ext', 'mp4')
+            fmts, _ = self._parse_m3u8_formats_and_subtitles(doc, res.url, ext=ext, video_id=video_id,
+                                                             m3u8_id=m3u8_id, preference=kwargs.get('preference'))
+            if not fmts:
+                return []
+            for f in fmts:
+                f['http_headers'] = {**CB_HEADERS, **(f.get('http_headers') or {})}
+            if ChaturbateFollowFD is None:  # can't record it ourselves: leave it to FFmpeg (which may get 403)
+                return fmts
+            fmts = cb_pair_formats(fmts)
+            for f in fmts:
+                f['protocol'] = CB_FOLLOW_PROTOCOL
+                f['impersonate'] = True  # also keeps an external downloader (aria2c etc.) from taking it
+            return fmts
+
+    _CB_EXTRACTORS = (ChaturbateImpersonateIE,)
+except Exception:  # a future yt-dlp may move ChaturbateIE or impersonation: then yt-dlp's own extractor is used
+    _CB_EXTRACTORS = ()
+    ImpersonateTarget = None
+
+
+try:
+    if KickFollowFD is None or ImpersonateTarget is None:
+        raise ImportError
+
+    class _CbTrack(KickFollowFD):
+        """One playlist (video or audio) of a Chaturbate stream, followed live into its own file."""
+        OFFLINE_CHECK = 10 ** 9  # no channel check: the room ending stops the playlist
+        STALE_GROWING = 60       # nothing new for a minute: the show is over (or went private)
+        GIVE_UP = 4              # playlist fetches that fail in a row before anything was recorded
+
+        def __init__(self, fd, label, headers):
+            super().__init__(fd.ydl, fd.params)
+            self._fd, self._label, self._headers = fd, label, headers
+            self._seen, self._bytes, self._fails = set(), 0, 0
+            self.result = None
+
+        def run(self, url, path):
+            try:
+                with open(path, 'wb') as out:
+                    self._out = out
+                    self.result = self._follow(url, {}, vod=False)
+            except Exception as e:
+                self.result = 'error'
+                self._fd.report_warning(f'Chaturbate {self._label}: {e}')
+
+        def _stop_asked(self):
+            return self._fd._stop_asked() or (not self._bytes and self._fails >= self.GIVE_UP)
+
+        def _progress(self):
+            self._fd._progress()
+
+        def _get(self, url, tries=3):
+            for attempt in range(tries):
+                try:
+                    req = _YdRequest(url, headers=self._headers, extensions={'impersonate': ImpersonateTarget()})
+                    with self.ydl.urlopen(req) as resp:
+                        return resp.read()
+                except Exception as e:
+                    if attempt == tries - 1:
+                        self.to_screen(f'[chaturbate] {self._label}: {e}')
+                    else:
+                        time.sleep(1 + attempt)
+            return None
+
+        def _get_text(self, url):
+            doc = super()._get_text(url)
+            self._fails = 0 if doc is not None else self._fails + 1
+            return doc
+
+    class ChaturbateFollowFD(KickFollowFD):
+        FD_NAME = 'cbfollow'
+
+        def real_download(self, filename, info_dict):
+            opts = info_dict.get('downloader_options') or {}
+            headers = {**CB_HEADERS, **(info_dict.get('http_headers') or {})}
+            for h in ('User-Agent', 'Accept', 'Accept-Language', 'Sec-Fetch-Mode'):  # let curl_cffi set these
+                headers.pop(h, None)
+            self._worker = getattr(_LIVE_TL, 'worker', None)
+            self._key, self._info, self._filename = info_dict.get('id'), info_dict, filename
+            self._tmp = self.temp_name(filename)
+            self._start = self._last_t = time.time()
+            self._last_b = 0
+            self._lock = threading.Lock()
+            jobs = [('video', info_dict['url'])]
+            if opts.get('cb_audio_url'):
+                jobs.append(('audio', opts['cb_audio_url']))
+            self.to_screen('[chaturbate] Recording the stream through a browser-like connection')
+            self._tracks = [(_CbTrack(self, label, headers), url, f'{self._tmp}.{label}') for label, url in jobs]
+            threads = [threading.Thread(target=t.run, args=(url, path), daemon=True) for t, url, path in self._tracks]
+            for th in threads:
+                th.start()
+            for th in threads:
+                th.join()
+            paths = [path for t, url, path in self._tracks if t._bytes]
+            if not self._tracks[0][0]._bytes:
+                for _, _, path in self._tracks:
+                    if os.path.exists(path):
+                        os.remove(path)
+                self.report_error(CB_BLOCKED_HELP if self._tracks[0][0]._fails else 'Nothing could be recorded '
+                                  'from Chaturbate')
+                return False
+            if not self._join(paths):
+                return False
+            for _, _, path in self._tracks:
+                if os.path.exists(path):
+                    os.remove(path)
+            self.try_rename(self._tmp, filename)
+            size = os.path.getsize(filename)
+            self._hook_progress({'status': 'finished', 'downloaded_bytes': size, 'total_bytes': size,
+                                 'filename': filename, 'elapsed': time.time() - self._start}, info_dict)
+            return True
+
+        def _join(self, paths):
+            """Put the recorded video (and audio) into one file at self._tmp."""
+            if len(paths) == 1:
+                os.replace(paths[0], self._tmp)
+                return True
+            from yt_dlp.postprocessor.ffmpeg import FFmpegPostProcessor
+            exe = FFmpegPostProcessor(self.ydl).executable
+            if not exe:
+                self.report_warning('FFmpeg is missing, so only the video (without sound) was kept')
+                os.replace(paths[0], self._tmp)
+                return True
+            self.to_screen('[chaturbate] Joining the recorded video and audio')
+            args = [exe, '-y', '-loglevel', 'error', '-copyts', '-i', paths[0], '-i', paths[1],
+                    '-map', '0:v:0', '-map', '1:a:0', '-c', 'copy', '-avoid_negative_ts', 'make_zero',
+                    '-movflags', '+faststart', '-f', 'mp4', self._tmp]
+            r = subprocess.run(args, capture_output=True, text=True,
+                               creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0))
+            if r.returncode != 0:
+                self.report_warning(f'Could not join the video and audio ({(r.stderr or "").strip()[-300:]}); '
+                                    'kept the video without sound')
+                os.replace(paths[0], self._tmp)
+            return True
+
+        def _progress(self):
+            with self._lock:
+                now = time.time()
+                done = sum(t._bytes for t, _, _ in self._tracks)
+                speed = max(0, done - self._last_b) / max(0.001, now - self._last_t)
+                self._last_b, self._last_t = done, now
+                try:
+                    self._hook_progress({'status': 'downloading', 'downloaded_bytes': done,
+                                         'elapsed': now - self._start, 'speed': speed,
+                                         'tmpfilename': self._tmp, 'filename': self._filename}, self._info)
+                except Exception:
+                    pass
+
+    _yd_downloader.PROTOCOL_MAP[CB_FOLLOW_PROTOCOL] = ChaturbateFollowFD
+except Exception:  # no impersonation or a reshaped yt-dlp: Chaturbate is left to yt-dlp and FFmpeg
+    ChaturbateFollowFD = None
+
+
 EXTRA_EXTRACTORS = (SunoIE, SunoPlaylistIE, SunoProfileIE, SunoLibraryIE, *_TWITCH_EXTRACTORS,
-                    *_KICK_EXTRACTORS, *_YTM_EXTRACTORS)
+                    *_KICK_EXTRACTORS, *_CB_EXTRACTORS, *_YTM_EXTRACTORS)
 
 
 def make_ydl(opts):
