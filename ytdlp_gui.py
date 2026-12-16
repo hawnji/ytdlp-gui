@@ -11,6 +11,7 @@ It also works if yt-dlp is installed with pip.
 FFmpeg is needed for merging best video+audio, audio conversion and embedding.
 """
 
+from contextlib import ExitStack
 import json
 import os
 import queue
@@ -333,10 +334,10 @@ def suno_player_audio(song_id, duration, speed, cancel, report):
                     raise ExtractorError('Suno changed tracks during playback. Please retry this song.', expected=True)
                 if length and state['seconds'] > last:
                     last, stalled = state['seconds'], time.monotonic()
-                    percent = min(100, int(100 * last / length))
-                    if percent // 10 > announced:
-                        announced = percent // 10
-                        report(f'Suno playback {percent}%')
+                    percent = min(99, int(100 * last / length))
+                    if percent > announced:
+                        announced = percent
+                        report(percent)
                     if last >= length - 0.08:
                         break
                 if time.monotonic() - stalled > 30:
@@ -455,9 +456,12 @@ class SunoIE(InfoExtractor):
 
         capture = self._downloader.params.get('suno_capture')
         if capture:
-            self.to_screen('Starting the Suno player')
             duration = float_or_none((clip.get('metadata') or {}).get('duration'))
-            audio = capture.capture(song_id, duration, self._downloader.params['suno_cancel'], self.to_screen)
+            def report(percent):
+                self._downloader.params['suno_progress'](song_id, clip, percent)
+
+            report(0)
+            audio = capture.capture(song_id, duration, self._downloader.params['suno_cancel'], report)
             return self._song_info(song_id, clip, [audio], webpage)
 
         private = not clip.get('title') or not playable(clip)
@@ -2613,9 +2617,16 @@ class Worker(threading.Thread):
     LIVE_RECHECK = (300, 20, 60)  # seconds between checks: scheduled later, due now, channel not live
 
     def __init__(self, jobs, args, q, parallel=1, args_whole=None, clip_confirmed=False, clean_on_cancel=True,
-                 format_overrides=None, item_picks=None, wait_live=False, playback=None):
+                 format_overrides=None, item_picks=None, wait_live=False, playback=None, suno_settings=None):
         super().__init__(daemon=True)
         self.playback = playback
+        self.suno_settings = suno_settings
+        self._player_lock = threading.Lock()
+        self._auto_player = None
+        if suno_settings and not playback:
+            fmt = suno_settings['audio_format']
+            self._auto_player = SunoPlayback(output=fmt if suno_settings['mode'] == 'audio'
+                                            and not fmt.startswith('Best') else 'Original M4A')
         self.wait_live = wait_live  # wait for scheduled streams and premieres instead of failing on them
         self._live_keys = set()     # items being recorded live: Cancel stops them and keeps the recording
         self._live_stopping = set()
@@ -2731,6 +2742,18 @@ class Worker(threading.Thread):
             with self._lock:
                 self._touched.setdefault(key, set()).update(paths)
 
+    def _suno_progress(self, key, clip, percent):
+        if key in self.cancel_keys:
+            raise ItemCancelled('Cancelled during Suno playback', key)
+        title = clip.get('title') or key
+        self._tl.song = {'id': key, 'title': title}
+        self.q.put(('progress', {
+            'key': key, 'title': title, 'url': f'https://suno.com/song/{key}',
+            'thumb': clip.get('image_large_url') or clip.get('image_url'),
+            'status': 'downloading', 'pct': percent, 'format_id': 'playback',
+            'size': '', 'speed': '', 'eta': '', 'fragment': (None, None),
+        }))
+
     def _hook(self, d):
         info = d.get('info_dict') or {}
         key = info.get('id') or d.get('filename') or '?'
@@ -2745,6 +2768,9 @@ class Worker(threading.Thread):
                 raise DownloadCancelled('Cancelled by user')
             if key in self.cancel_keys:
                 raise ItemCancelled(f'Cancelled {info.get("title") or key}', key)
+        # The loopback copy happens after playback. Don't reset the progress bar to zero.
+        if getattr(self._tl, 'song', None) and info.get('format_id') == 'playback' and d.get('status') == 'downloading':
+            return
         total = None if live else d.get('total_bytes') or d.get('total_bytes_estimate')
         done = d.get('downloaded_bytes') or 0
         if live:
@@ -2833,11 +2859,12 @@ class Worker(threading.Thread):
                 self._clip_choice = box.get('answer') or 'cancel'
             return self._clip_choice
 
-    def _opts(self, args=None):
+    def _opts(self, args=None, player=None):
         opts = dict(yt_dlp.parse_options(args or self.args).ydl_opts)
-        if self.playback:
-            opts.update(suno_capture=self.playback, suno_cancel=self.cancel)
-            if self.playback.output == 'Original M4A':
+        player = player or self.playback
+        if player:
+            opts.update(suno_capture=player, suno_cancel=self.cancel, suno_progress=self._suno_progress)
+            if player.output == 'Original M4A':
                 # Suno's Opus-in-MP4 requires the MP4 muxer. FFmpeg guesses iPod from .m4a.
                 pp_args = opts.get('postprocessor_args') or {}
                 for name in ('metadata', 'embedthumbnail'):
@@ -2852,7 +2879,8 @@ class Worker(threading.Thread):
 
     def _expand(self, ydl, url):
         """Return (entries, info): playlist items as jobs, or info to process directly."""
-        info = self._resolve_or_wait(ydl, url) if self.wait_live else self._resolve(ydl, url)
+        wait = self.wait_live and not ydl.params.get('suno_capture')
+        info = self._resolve_or_wait(ydl, url) if wait else self._resolve(ydl, url)
         if not info:
             return [], None
         if info.get('_type') not in ('playlist', 'multi_video') or ydl.params.get('lazy_playlist'):
@@ -2985,6 +3013,7 @@ class Worker(threading.Thread):
                 return first
 
         def failed(kind, item, extra, info=None):
+            info = info or self._tl.song
             root = item if kind == 'url' else self._root.get(id(item))
             with self._lock:
                 if root:
@@ -3008,29 +3037,50 @@ class Worker(threading.Thread):
                 self._on_error()
                 self.q.put(('log', f'ERROR: could not start yt-dlp: {e}'))
                 return
-            whole = {}  # a second YoutubeDL without the clip, made only if needed
+            # Keep the audio folder, format and sign-in isolated from other sites in a mixed batch.
+            clients = {(False, False): ydl}
+            with ExitStack() as stack:
+                stack.enter_context(ydl)
 
-            def ydl_for(kind):
-                if kind != 'entry_whole':
-                    return ydl
-                if 'ydl' not in whole:
-                    whole['ydl'] = make_ydl(self._opts(self.args_whole))
-                    whole['ydl']._grabbit_claims = self._name_claims
-                return whole['ydl']
+                def client_for(suno, whole):
+                    key = (suno, whole)
+                    if key not in clients:
+                        if suno:
+                            settings = self._auto_player.settings(self.suno_settings)
+                            if whole:
+                                settings.update(clip_start='', clip_end='')
+                            opts = self._opts(build_args(settings), self._auto_player)
+                        else:
+                            opts = self._opts(self.args_whole)
+                        client = stack.enter_context(make_ydl(opts))
+                        client._grabbit_claims = self._name_claims
+                        clients[key] = client
+                    return clients[key]
 
-            with ydl:
                 while not stop.is_set():
                     try:
                         kind, item, extra = jobs.get(timeout=0.2)
                     except queue.Empty:
                         continue
                     info = None
+                    self._tl.song = None
+                    locked = False
                     before = getattr(self._tl, 'errors', 0)
                     try:
                         if self.cancel.is_set():
                             continue
                         if kind != 'url' and isinstance(item, dict) and item.get('id') in self.cancel_keys:
                             raise ItemCancelled('cancelled before it started')
+                        url = item if kind == 'url' else item.get('url') or ''
+                        root = self._root.get(id(item)) or (extra or {}).get('playlist_webpage_url') or ''
+                        auto = bool(self._auto_player and not SunoLibraryIE.suitable(root)
+                                    and any(ie.suitable(url) for ie in (SunoIE, SunoPlaylistIE, SunoProfileIE)))
+                        if auto:
+                            self._player_lock.acquire()
+                            locked = True
+                            if self.cancel.is_set():
+                                continue
+                        ydl = client_for(auto, kind == 'entry_whole')
                         if kind == 'url':
                             self.q.put(('log', f'=== {item}'))
                             entries, info = self._expand(ydl, item)
@@ -3042,7 +3092,7 @@ class Worker(threading.Thread):
                                     self.q.put(('log', f'Skipping {info.get("title") or item}: '
                                                        'already being downloaded in this batch'))
                                 elif info is not None:
-                                    spec = self.format_overrides.get(item)
+                                    spec = None if auto else self.format_overrides.get(item)
                                     if spec:  # this link has an exact quality chosen in the Formats window
                                         saved = ydl.format_selector, ydl.params.get('format')
                                         ydl.format_selector = ydl.build_format_selector(spec)
@@ -3091,7 +3141,7 @@ class Worker(threading.Thread):
                         else:
                             if item.get('live_status') == 'is_live':
                                 self._free_slot()
-                            ydl_for(kind).process_ie_result(dict(item), download=True, extra_info=extra)
+                            ydl.process_ie_result(dict(item), download=True, extra_info=extra)
                         if getattr(self._tl, 'errors', 0) > before:
                             failed(kind, item, extra, info)
                         finish_one()
@@ -3115,6 +3165,8 @@ class Worker(threading.Thread):
                             failed(kind, item, extra, info)
                         finish_one()
                     finally:
+                        if locked:
+                            self._player_lock.release()
                         jobs.task_done()
                     if self._thread_should_leave():
                         break
@@ -3208,6 +3260,8 @@ class Worker(threading.Thread):
         finally:
             if self.playback:
                 self.playback.close()
+            if self._auto_player:
+                self._auto_player.close()
         self.q.put(('finished', ok))
 
 
@@ -7045,9 +7099,6 @@ class App(tk.Tk):
         hint.pack(fill='x', pady=(4, 0))
         self._url_section = ttk.Label(hint, text='One link per line',
                                       style='CardHint.TLabel')
-        suno = ttk.Button(hint, text='Suno playback…', command=self._suno_playback)
-        suno.pack(side='right')
-        Tip(suno, 'Save public Suno songs, playlists and profiles with the built-in player')
         self.lbl_overrides = ttk.Label(hint, text='', style='CardActive.TLabel', cursor='hand2')
         self.lbl_overrides.pack(side='right')
         self._url_section.pack(side='left')
@@ -7060,6 +7111,9 @@ class App(tk.Tk):
         ttk.Button(btns, text='From file…', command=self._load_urls).pack(side='left', padx=(6, 0))
         ttk.Button(btns, text='Formats…', command=self._open_formats).pack(side='left', padx=(6, 0))
         ttk.Button(btns, text='Pick items…', command=self._open_picker).pack(side='left', padx=(6, 0))
+        suno = ttk.Button(btns, text='Suno playback…', command=self._suno_playback)
+        suno.pack(side='left', padx=(6, 0))
+        Tip(suno, 'Choose the audio format and playback speed for Suno links')
         checks = ttk.Frame(row, style='Card.TFrame')
         c = ttk.Checkbutton(checks, text='Watch clipboard', variable=self.watch_clipboard,
                             command=self._on_watch_toggle, style='Card.TCheckbutton')
@@ -7505,7 +7559,8 @@ class App(tk.Tk):
                              clean_on_cancel=s.get('clean_on_cancel', True),
                              format_overrides={} if playback else {u: f for u, f in self.format_overrides.items() if u in urls},
                              item_picks={u: set(ids) for u, ids in self.item_picks.items() if u in urls},
-                             wait_live=not playback and bool(s.get('wait_live', True)), playback=playback)
+                             wait_live=not playback and bool(s.get('wait_live', True)), playback=playback,
+                             suno_settings=s)
         if playback:
             self.status.set('Starting Suno playback…')
         self.worker.start()

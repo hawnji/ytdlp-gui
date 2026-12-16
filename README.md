@@ -16,13 +16,11 @@ A desktop downloader for Windows built on [yt-dlp](https://github.com/yt-dlp/yt-
 
 ## Save a Suno song
 
-For a direct file, use **Download**. Suno may require a signed-in browser under **Options → Cookies from** and may charge a download against your plan.
+Paste public Suno songs, share links, playlists, albums or profiles alongside links from other sites and click **Download**. Grabbit saves Suno tracks to your audio folder. **Audio only** uses your chosen audio format. **Video** keeps the original Suno M4A while downloading videos from other sites as usual.
 
-For public songs you have permission to save, **Suno playback** uses a muted, temporary Edge or Chrome session. It needs FFmpeg and ffprobe. No browser extension, tab sharing or Suno login is required.
+For a Suno-only batch, **Suno playback…** beside **Pick items…** lets you choose the format and change the default 4× speed to 1×. Each song's progress appears in the downloads list. Grabbit checks the audio for gaps before saving.
 
-1. Paste Suno songs, share links, playlists, albums or public profiles, one per line.
-2. Click **Suno playback…** below the link box. Choose a format and playback speed, then click **Save audio**.
-3. Grabbit processes one song at a time and checks the audio for gaps before saving it to your audio folder. If playback stalls, try **1×**.
+Public playback uses a muted, temporary Edge or Chrome session, FFmpeg and ffprobe. Only save songs you have permission to download. Your personal Suno library still uses **Options → Cookies from** and may charge downloads against your Suno plan.
 
 **Original M4A** keeps the stream's audio codec, which may be Opus. Choose **MP3** or **M4A (AAC)** for players that cannot read Opus in M4A. WAV and FLAC cannot restore detail lost in the streamed audio.
 

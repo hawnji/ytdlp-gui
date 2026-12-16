@@ -21,6 +21,19 @@ class SunoTests(unittest.TestCase):
         with self.assertRaises(g.DownloadCancelled):
             g.suno_player_audio(self.sid, 1, 4, cancel, print)
 
+    def test_share_failure_uses_the_playing_row(self):
+        settings = dict(g.DEFAULTS, mode='audio', audio_format='mp3', only_new=False)
+        messages = queue.Queue()
+        worker = g.Worker([self.share], g.build_args(settings), messages, suno_settings=settings, wait_live=True)
+        redirect = ('', SimpleNamespace(url='https://suno.com/song/' + self.sid))
+        with patch.object(g.SunoIE, '_download_webpage_handle', return_value=redirect), \
+             patch.object(g, 'suno_api', return_value={'title': 'Test'}), \
+             patch.object(g, 'suno_player_audio', side_effect=g.ExtractorError('Stopped', expected=True)) as play:
+            worker.run()
+        play.assert_called_once()
+        rows = [(k, d['key']) for k, d in messages.queue if k in ('progress', 'item_failed')]
+        self.assertEqual(rows, [('progress', self.sid), ('item_failed', self.sid)])
+
 
 @unittest.skipUnless(shutil.which('ffmpeg') and shutil.which('ffprobe'), 'needs FFmpeg')
 class SunoAudioTests(unittest.TestCase):
@@ -33,6 +46,44 @@ class SunoAudioTests(unittest.TestCase):
     def test_short_recording_is_rejected(self):
         with self.assertRaises(g.ExtractorError):
             g.check_suno_audio(self.audio, 5)
+
+    def test_download_routes_mixed_links_and_reports_playlist_progress(self):
+        playlist = 'https://suno.com/playlist/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'
+        other = 'https://example.org/movie'
+        clip = {'id': SunoTests.sid, 'title': 'Test', 'metadata': {'duration': 1}}
+        seen = []
+        expand = g.Worker._expand
+
+        def route(worker, ydl, url):
+            if url == other:
+                seen.append((ydl.params.get('suno_capture'), ydl.params['format']))
+                return [], None
+            return expand(worker, ydl, url)
+
+        def play(song_id, duration, speed, cancel, report):
+            for percent in (21, 57, 99):
+                report(percent)
+            return self.audio, duration
+
+        with tempfile.TemporaryDirectory() as folder:
+            audio = Path(folder) / 'audio'
+            settings = dict(g.DEFAULTS, outdir=folder, outdir_audio=str(audio), mode='video',
+                            embed_thumb=False, only_new=False)
+            args = g.build_args(settings)
+            messages = queue.Queue()
+            worker = g.Worker([playlist, other], args, messages, wait_live=True, suno_settings=settings)
+            data = {'name': 'Collection', 'playlist_clips': [{'clip': clip}], 'num_total_results': 1}
+            with patch.object(g.Worker, '_expand', route), \
+                 patch.object(g.SunoPlaylistIE, '_download_json', return_value=data), \
+                 patch.object(g, 'suno_api', return_value=clip), \
+                 patch.object(g, 'suno_player_audio', side_effect=play):
+                worker.run()
+            events = list(messages.queue)
+            self.assertEqual(events[-1], ('finished', True), str(events)[-1400:])
+            self.assertEqual(seen, [(None, args[args.index('-f') + 1])])
+            self.assertEqual(len(list(audio.glob('*.m4a'))), 1)
+            progress = [(d['key'], d['pct']) for k, d in events if k == 'progress']
+            self.assertEqual(progress, [(SunoTests.sid, p) for p in (0, 21, 57, 99, 100)])
 
     def test_batch(self):
         redirect = ('', SimpleNamespace(url='https://suno.com/song/' + SunoTests.sid))
