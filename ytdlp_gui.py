@@ -379,11 +379,14 @@ def check_suno_audio(data, duration):
 
 
 class SunoPlayback:
-    """Serve one validated M4A at a time to the usual yt-dlp download pipeline."""
-    def __init__(self, speed=4, output='Original M4A'):
+    """Each download thread serves its own validated M4A to yt-dlp."""
+    SPEEDS = (16, 8, 4, 1)
+    MAX_PARALLEL = 5
+
+    def __init__(self, speed=SPEEDS[0], output='Original M4A'):
         self.speed = speed
         self.output = output
-        self.server = None
+        self._local = threading.local()
 
     def settings(self, settings):
         fmt = 'Best (no convert)' if self.output == 'Original M4A' else self.output.split()[0]
@@ -417,16 +420,18 @@ class SunoPlayback:
                 if self.do_HEAD():
                     self.wfile.write(data)
 
-        self.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
-        threading.Thread(target=self.server.serve_forever, daemon=True).start()
-        return {'format_id': 'playback', 'url': f'http://127.0.0.1:{self.server.server_port}{route}',
+        server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        threading.Thread(target=server.serve_forever, args=(0.1,), daemon=True).start()
+        self._local.server = server
+        return {'format_id': 'playback', 'url': f'http://127.0.0.1:{server.server_port}{route}',
                 'ext': 'm4a', 'vcodec': 'none', 'acodec': codec, 'filesize': len(data)}
 
     def close(self):
-        if self.server:
-            self.server.shutdown()
-            self.server.server_close()
-            self.server = None
+        server = getattr(self._local, 'server', None)
+        if server:
+            server.shutdown()
+            server.server_close()
+            del self._local.server
 
 
 
@@ -2621,7 +2626,6 @@ class Worker(threading.Thread):
         super().__init__(daemon=True)
         self.playback = playback
         self.suno_settings = suno_settings
-        self._player_lock = threading.Lock()
         self._auto_player = None
         if suno_settings and not playback:
             fmt = suno_settings['audio_format']
@@ -2657,7 +2661,11 @@ class Worker(threading.Thread):
         self._ask_lock = threading.Lock()
         self.jobs = [('url', j, None) if isinstance(j, str) else tuple(j) for j in jobs]
         self.args, self.q = args, q
-        self.parallel = 1 if playback else max(1, int(parallel or 1))
+        self.parallel = max(1, int(parallel or 1))
+        player_limit = min(self.parallel, SunoPlayback.MAX_PARALLEL)
+        self._player_slots = threading.BoundedSemaphore(player_limit)
+        if playback:
+            self.parallel = player_limit
         self.cancel = threading.Event()
         self.errors = 0
         self._lock = threading.Lock()
@@ -3064,7 +3072,7 @@ class Worker(threading.Thread):
                         continue
                     info = None
                     self._tl.song = None
-                    locked = False
+                    player = None
                     before = getattr(self._tl, 'errors', 0)
                     try:
                         if self.cancel.is_set():
@@ -3075,11 +3083,13 @@ class Worker(threading.Thread):
                         root = self._root.get(id(item)) or (extra or {}).get('playlist_webpage_url') or ''
                         auto = bool(self._auto_player and not SunoLibraryIE.suitable(root)
                                     and any(ie.suitable(url) for ie in (SunoIE, SunoPlaylistIE, SunoProfileIE)))
-                        if auto:
-                            self._player_lock.acquire()
-                            locked = True
+                        if auto or self.playback:
+                            self._player_slots.acquire()
+                            player = self._auto_player if auto else self.playback
                             if self.cancel.is_set():
                                 continue
+                            if kind != 'url' and item.get('id') in self.cancel_keys:
+                                raise ItemCancelled('cancelled while waiting for Suno playback')
                         ydl = client_for(auto, kind == 'entry_whole')
                         if kind == 'url':
                             self.q.put(('log', f'=== {item}'))
@@ -3165,8 +3175,11 @@ class Worker(threading.Thread):
                             failed(kind, item, extra, info)
                         finish_one()
                     finally:
-                        if locked:
-                            self._player_lock.release()
+                        if player:
+                            try:
+                                player.close()
+                            finally:
+                                self._player_slots.release()
                         jobs.task_done()
                     if self._thread_should_leave():
                         break
@@ -3257,11 +3270,6 @@ class Worker(threading.Thread):
         except Exception as e:
             ok = False
             self.q.put(('log', f'ERROR: {e}'))
-        finally:
-            if self.playback:
-                self.playback.close()
-            if self._auto_player:
-                self._auto_player.close()
         self.q.put(('finished', ok))
 
 
@@ -6970,7 +6978,7 @@ class App(tk.Tk):
         nums.columnconfigure(1, weight=1, uniform='n')
         field(nums, 'Concurrent Download Limit', lambda m: ttk.Spinbox(
             m, from_=1, to=10, textvariable=self.parallel, width=4, state='readonly', wrap=False,
-            style='Side.TSpinbox'), 0, 0, (0, 6), 'How many downloads run at the same time (1 to 10)')
+            style='Side.TSpinbox'), 0, 0, (0, 6), 'How many downloads run at the same time (1 to 10, up to 5 for Suno playback)')
         field(nums, 'Speed limit, e.g. 2M', lambda m: ttk.Entry(m, textvariable=self.rate_limit, width=8,
                                                                  style='Side.TEntry'), 0, 1, (6, 0),
               'Most bytes per second for each download, e.g. 500K or 2M. Leave empty for no limit')
@@ -7472,12 +7480,13 @@ class App(tk.Tk):
         panel = ttk.Frame(dialog, padding=18)
         panel.pack(fill='both', expand=True)
         ttk.Label(panel, text='Save Suno audio', font=('Segoe UI', 13, 'bold')).pack(anchor='w')
-        ttk.Label(panel, text='Grabbit plays public songs silently, one at a time.\n'
+        ttk.Label(panel, text='Grabbit plays up to five public songs at once.\n'
                   'No extension or browser login needed.', justify='left').pack(anchor='w', pady=(4, 14))
         output = tk.StringVar(dialog, 'Original M4A')
-        speed = tk.StringVar(dialog, '4×')
+        speeds = [f'{rate}×' for rate in SunoPlayback.SPEEDS]
+        speed = tk.StringVar(dialog, speeds[0])
         for label, var, choices in (('Format', output, ['Original M4A', 'mp3', 'm4a (AAC)', 'wav', 'flac', 'opus']),
-                                    ('Playback speed', speed, ['4×', '1×'])):
+                                    ('Playback speed', speed, speeds)):
             row = ttk.Frame(panel)
             row.pack(fill='x', pady=4)
             ttk.Label(row, text=label).pack(side='left')
@@ -7490,7 +7499,7 @@ class App(tk.Tk):
         actions.pack(fill='x')
 
         def start():
-            playback = SunoPlayback(int(speed.get()[0]), output.get())
+            playback = SunoPlayback(int(speed.get().removesuffix('×')), output.get())
             dialog.destroy()
             self._start(playback=playback)
 

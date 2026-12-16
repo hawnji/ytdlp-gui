@@ -47,6 +47,38 @@ class SunoAudioTests(unittest.TestCase):
         with self.assertRaises(g.ExtractorError):
             g.check_suno_audio(self.audio, 5)
 
+    def test_download_limits_suno_to_five_players(self):
+        urls = [f'https://suno.com/song/aaaaaaaa-aaaa-aaaa-aaaa-{i:012d}' for i in range(6)]
+        lock = threading.Lock()
+        ready = threading.Event()
+        active = peak = 0
+        speeds = []
+
+        def play(song_id, duration, speed, cancel, report):
+            nonlocal active, peak
+            with lock:
+                active += 1
+                peak = max(peak, active)
+                speeds.append(speed)
+                if active == 5:
+                    ready.set()
+            self.assertTrue(ready.wait(10))
+            with lock:
+                active -= 1
+            return self.audio, duration
+
+        with tempfile.TemporaryDirectory() as folder:
+            settings = dict(g.DEFAULTS, outdir_audio=folder, embed_thumb=False, only_new=False)
+            messages = queue.Queue()
+            worker = g.Worker(urls, g.build_args(settings), messages, parallel=8, suno_settings=settings)
+            clip = {'title': 'Test', 'metadata': {'duration': 1}}
+            with patch.object(g, 'suno_api', return_value=clip), patch.object(g, 'suno_player_audio', side_effect=play):
+                worker.run()
+            self.assertEqual(messages.queue[-1], ('finished', True), str(list(messages.queue))[-1000:])
+            self.assertEqual(peak, 5)
+            self.assertEqual(speeds, [16] * 6)
+            self.assertEqual(len(list(Path(folder).glob('*.m4a'))), 6)
+
     def test_download_routes_mixed_links_and_reports_playlist_progress(self):
         playlist = 'https://suno.com/playlist/aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa'
         other = 'https://example.org/movie'
@@ -94,7 +126,7 @@ class SunoAudioTests(unittest.TestCase):
                 settings = playback.settings(dict(g.DEFAULTS, outdir_audio=folder, embed_thumb=False, only_new=False))
                 messages = queue.Queue()
                 worker = g.Worker([SunoTests.share, other], g.build_args(settings), messages, parallel=4, playback=playback)
-                self.assertEqual(worker.parallel, 1)
+                self.assertEqual(worker.parallel, 4)
                 clip = {'title': 'Test', 'metadata': {'duration': 1}}
                 with patch.object(g.SunoIE, '_download_webpage_handle', return_value=redirect), \
                      patch.object(g, 'suno_api', return_value=clip), \

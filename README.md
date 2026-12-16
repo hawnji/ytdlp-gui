@@ -18,7 +18,9 @@ A desktop downloader for Windows built on [yt-dlp](https://github.com/yt-dlp/yt-
 
 Paste public Suno songs, share links, playlists, albums or profiles alongside links from other sites and click **Download**. Grabbit saves Suno tracks to your audio folder. **Audio only** uses your chosen audio format. **Video** keeps the original Suno M4A while downloading videos from other sites as usual.
 
-For a Suno-only batch, **Suno playback…** beside **Pick items…** lets you choose the format and change the default 4× speed to 1×. Each song's progress appears in the downloads list. Grabbit checks the audio for gaps before saving.
+Suno playback defaults to **16×**. Set **Concurrent Download Limit** to **5** to play up to five songs at once. Lower limits are respected, and higher limits still allow at most five simultaneous Suno players. Each song has its own progress bar and Grabbit checks the audio for gaps before saving.
+
+For a Suno-only batch, **Suno playback…** beside **Pick items…** lets you choose the format and switch to 8×, 4× or 1× if playback stalls.
 
 Public playback uses a muted, temporary Edge or Chrome session, FFmpeg and ffprobe. Only save songs you have permission to download. Your personal Suno library still uses **Options → Cookies from** and may charge downloads against your Suno plan.
 
