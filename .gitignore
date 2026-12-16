@@ -5,3 +5,4 @@ dist/
 __pycache__/
 *.pyc
 _build_info.py
+/Suno/*.m4a

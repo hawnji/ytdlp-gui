@@ -74,7 +74,7 @@ def _suno_client_cookie(ydl):
     """The browser's Suno login cookie (Clerk's __client), or None if Grabbit wasn't given one."""
     best = None
     for c in ydl.cookiejar:
-        if c.name == '__client' and c.domain.lstrip('.').endswith('suno.com') and c.value:
+        if c.name == '__client' and c.domain.lstrip('.') in ('suno.com', 'auth.suno.com', 'clerk.suno.com') and c.value:
             if best is None or 'auth.' in c.domain:
                 best = c.value
     return best
@@ -83,10 +83,12 @@ def _suno_client_cookie(ydl):
 def suno_login_problem(ie):
     """A plain explanation of why we have no Suno login, for error messages."""
     ydl = ie._downloader
-    if not ydl.params.get('cookiesfrombrowser'):
-        return '"Cookies from browser" is set to None, so Grabbit can\'t see your Suno login. ' + SUNO_LOGIN_HELP
-    browser = ydl.params['cookiesfrombrowser'][0]
+    browser = (ydl.params.get('cookiesfrombrowser') or [None])[0]
     if not _suno_client_cookie(ydl):
+        if ydl.params.get('cookiefile'):
+            return 'The selected cookies file has no Suno login. ' + SUNO_LOGIN_HELP
+        if not browser:
+            return 'Sign in at suno.com, then select that browser under Options → Cookies from and retry.'
         return (f'Grabbit read the cookies from {browser.title()} but found no Suno login in them. Make sure you are '
                 f'logged in to suno.com in {browser.title()} (not another browser or profile). If it is Chrome or '
                 'Edge, close it completely and try again, or use Firefox.')
@@ -171,7 +173,7 @@ def _suno_headers(ydl, token=None):
             jar = {c.name: c.value for c in ydl.cookiejar if 'suno' in c.domain and c.value}
             ydl._suno_device = jar.get('suno_device_id') or jar.get('ajs_anonymous_id') or str(uuid.uuid4())
         stamp = base64.b64encode(json.dumps({'timestamp': int(time.time() * 1000)}).encode()).decode()
-        h.update({'Authorization': f'Bearer {token}', 'device-id': ydl._suno_device.strip('"%22'),
+        h.update({'Authorization': f'Bearer {token}', 'device-id': urllib.parse.unquote(ydl._suno_device).strip('"'),
                   'browser-token': json.dumps({'token': stamp})})
     return h
 
@@ -254,7 +256,7 @@ def suno_download_link(ie, song_id, token, fmt='mp3', clip=None):
                 final = urlh.url
                 urlh.close()
                 # if Suno streamed the file itself, the download needs the same login headers
-                return final, (h if 'suno.com/api/' in final else {})
+                return final, (h if final.split('?')[0] == url else {})
             body = urlh.read(200_000).decode('utf-8', 'replace')
             urlh.close()
             try:
@@ -291,6 +293,142 @@ def suno_download_link(ie, song_id, token, fmt='mp3', clip=None):
     return None, None
 
 
+def suno_player_audio(song_id, duration, speed, cancel, report):
+    """Play one song in a disposable browser context. Only the audio stream leaves the player."""
+    import base64
+    if cancel.is_set():
+        raise DownloadCancelled()
+    try:
+        from playwright.sync_api import sync_playwright, Error as PlayerError
+    except ImportError:
+        raise ExtractorError('Suno playback requires Playwright. Install it with pip install playwright.', expected=True)
+    if not re.fullmatch(SunoIE._UUID_RE, song_id):
+        raise ExtractorError('Invalid Suno song ID', expected=True)
+    with sync_playwright() as p:
+        for channel in ('msedge', 'chrome'):
+            try:
+                browser = p.chromium.launch(channel=channel, headless=True, args=['--mute-audio'])
+                break
+            except PlayerError:
+                continue
+        else:
+            raise ExtractorError('Grabbit could not start Edge or Chrome. Check that one is installed.', expected=True)
+        try:
+            page = browser.new_page()
+            page.add_init_script(path=os.path.join(RES_DIR, 'assets', 'suno-player.js'))
+            page.goto(f'https://suno.com/song/{song_id}', wait_until='domcontentloaded', timeout=30000)
+            play = page.locator('button[aria-label="Play"]:visible').first
+            play.wait_for(timeout=15000)
+            page.wait_for_timeout(1000)  # allow the song page to attach its controls
+            play.click(timeout=5000)
+            last, announced, stalled = 0, -1, time.monotonic()
+            while True:
+                if cancel.wait(0.4):
+                    raise DownloadCancelled()
+                state = page.evaluate('speed => grabbitStatus(speed)', speed)
+                length = duration or state['duration']
+                if not duration and length:
+                    duration = length
+                if song_id not in urllib.parse.urlparse(page.url).path or state['tracks'] > 1:
+                    raise ExtractorError('Suno changed tracks during playback. Please retry this song.', expected=True)
+                if length and state['seconds'] > last:
+                    last, stalled = state['seconds'], time.monotonic()
+                    percent = min(100, int(100 * last / length))
+                    if percent // 10 > announced:
+                        announced = percent // 10
+                        report(f'Suno playback {percent}%')
+                    if last >= length - 0.08:
+                        break
+                if time.monotonic() - stalled > 30:
+                    raise ExtractorError('Suno playback stalled. Check that the song plays while signed out.', expected=True)
+            data = bytearray()
+            while len(data) < state['total']:
+                if cancel.is_set():
+                    raise DownloadCancelled()
+                chunk = page.evaluate('offset => grabbitRead(offset)', len(data))
+                if not chunk:
+                    raise ExtractorError('Suno returned incomplete audio.', expected=True)
+                data.extend(base64.b64decode(chunk))
+            return bytes(data), duration
+        except PlayerError as exc:
+            raise ExtractorError('Could not play this song in the built-in Suno player. '
+                                 'Check that the song is public and playable.', expected=True, cause=exc)
+        finally:
+            browser.close()
+
+
+def check_suno_audio(data, duration):
+    """Validate the actual packet timeline, since the header may describe a longer song."""
+    ff = shutil.which('ffprobe')
+    if not ff:
+        raise ExtractorError('Suno playback needs ffprobe next to FFmpeg.', expected=True)
+    result = subprocess.run([ff, '-v', 'error', '-protocol_whitelist', 'pipe', '-f', 'mov', '-i', 'pipe:0',
+                             '-select_streams', 'a:0', '-show_entries', 'stream=codec_name:packet=pts_time,duration_time',
+                             '-of', 'json'], input=data, capture_output=True, creationflags=_NO_WINDOW, timeout=60)
+    info = json.loads(result.stdout or b'{}')
+    end = 0
+    for packet in info.get('packets', []):
+        start = float_or_none(packet.get('pts_time'))
+        if start is None or abs(start - end) > 0.15:
+            raise ExtractorError('Suno playback has a gap. Retry at normal speed.', expected=True)
+        end = start + (float_or_none(packet.get('duration_time')) or 0)
+    if result.returncode or result.stderr or not end or abs(end - duration) > 0.3:
+        raise ExtractorError('Suno playback was incomplete. Retry at normal speed.', expected=True)
+    return info['streams'][0]['codec_name']
+
+
+class SunoPlayback:
+    """Serve one validated M4A at a time to the usual yt-dlp download pipeline."""
+    def __init__(self, speed=4, output='Original M4A'):
+        self.speed = speed
+        self.output = output
+        self.server = None
+
+    def settings(self, settings):
+        fmt = 'Best (no convert)' if self.output == 'Original M4A' else self.output.split()[0]
+        return dict(settings, mode='audio', cookies_browser='None', audio_format=fmt)
+
+    def capture(self, song_id, duration, cancel, report):
+        import secrets
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        self.close()
+        data, duration = suno_player_audio(song_id, duration, self.speed, cancel, report)
+        codec = check_suno_audio(data, duration)
+        route = '/' + secrets.token_hex(24) + '.m4a'
+
+        class Handler(BaseHTTPRequestHandler):
+            def log_message(self, *args):
+                pass
+
+            def do_HEAD(self):
+                if self.path != route:
+                    self.send_error(404)
+                    return False
+                self.send_response(200)
+                self.send_header('Content-Type', 'audio/mp4')
+                self.send_header('Content-Length', str(len(data)))
+                self.send_header('Cache-Control', 'no-store')
+                self.end_headers()
+                return True
+
+            def do_GET(self):
+                if self.do_HEAD():
+                    self.wfile.write(data)
+
+        self.server = ThreadingHTTPServer(('127.0.0.1', 0), Handler)
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+        return {'format_id': 'playback', 'url': f'http://127.0.0.1:{self.server.server_port}{route}',
+                'ext': 'm4a', 'vcodec': 'none', 'acodec': codec, 'filesize': len(data)}
+
+    def close(self):
+        if self.server:
+            self.server.shutdown()
+            self.server.server_close()
+            self.server = None
+
+
+
 class SunoIE(InfoExtractor):
     """Suno songs. yt-dlp deliberately ships without Suno support, so the GUI adds it."""
     IE_NAME = 'suno'
@@ -314,6 +452,13 @@ class SunoIE(InfoExtractor):
         def playable(c):
             a = c.get('audio_url') or ''
             return a.startswith('http') and 'forbidden' not in a  # private songs get a fake '…/forbidden' link
+
+        capture = self._downloader.params.get('suno_capture')
+        if capture:
+            self.to_screen('Starting the Suno player')
+            duration = float_or_none((clip.get('metadata') or {}).get('duration'))
+            audio = capture.capture(song_id, duration, self._downloader.params['suno_cancel'], self.to_screen)
+            return self._song_info(song_id, clip, [audio], webpage)
 
         private = not clip.get('title') or not playable(clip)
         if private:
@@ -347,8 +492,6 @@ class SunoIE(InfoExtractor):
                     if link:
                         got = {**got, 'audio_url': link, '_headers': link_headers}
                 clip = got if got.get('title') or playable(got) else clip
-        meta = clip.get('metadata') or {}
-
         formats = []
         audio = url_or_none(clip.get('audio_url'))
         if audio and 'forbidden' in audio:
@@ -365,10 +508,13 @@ class SunoIE(InfoExtractor):
             formats.append({'format_id': 'mp4', 'url': video, 'ext': 'mp4',
                             'vcodec': 'h264', 'acodec': 'aac', 'quality': 0})
         if not formats:
-            raise ExtractorError('Suno did not offer a downloadable file for this song (it may be private, deleted '
-                                 'or still generating). If it is one of yours: ' + suno_login_problem(self),
+            raise ExtractorError('Suno did not offer a direct file. Try Suno playback for a playable song. '
+                                 + suno_login_problem(self),
                                  expected=True)
+        return self._song_info(song_id, clip, formats, webpage)
 
+    def _song_info(self, song_id, clip, formats, webpage):
+        meta = clip.get('metadata') or {}
         title = clip.get('title')
         if not title:
             webpage = webpage or self._download_webpage(f'https://suno.com/song/{song_id}', song_id, fatal=False)
@@ -2467,8 +2613,9 @@ class Worker(threading.Thread):
     LIVE_RECHECK = (300, 20, 60)  # seconds between checks: scheduled later, due now, channel not live
 
     def __init__(self, jobs, args, q, parallel=1, args_whole=None, clip_confirmed=False, clean_on_cancel=True,
-                 format_overrides=None, item_picks=None, wait_live=False):
+                 format_overrides=None, item_picks=None, wait_live=False, playback=None):
         super().__init__(daemon=True)
+        self.playback = playback
         self.wait_live = wait_live  # wait for scheduled streams and premieres instead of failing on them
         self._live_keys = set()     # items being recorded live: Cancel stops them and keeps the recording
         self._live_stopping = set()
@@ -2499,7 +2646,7 @@ class Worker(threading.Thread):
         self._ask_lock = threading.Lock()
         self.jobs = [('url', j, None) if isinstance(j, str) else tuple(j) for j in jobs]
         self.args, self.q = args, q
-        self.parallel = max(1, int(parallel or 1))
+        self.parallel = 1 if playback else max(1, int(parallel or 1))
         self.cancel = threading.Event()
         self.errors = 0
         self._lock = threading.Lock()
@@ -2688,6 +2835,14 @@ class Worker(threading.Thread):
 
     def _opts(self, args=None):
         opts = dict(yt_dlp.parse_options(args or self.args).ydl_opts)
+        if self.playback:
+            opts.update(suno_capture=self.playback, suno_cancel=self.cancel)
+            if self.playback.output == 'Original M4A':
+                # Suno's Opus-in-MP4 requires the MP4 muxer. FFmpeg guesses iPod from .m4a.
+                pp_args = opts.get('postprocessor_args') or {}
+                for name in ('metadata', 'embedthumbnail'):
+                    pp_args[name + '+ffmpeg_o'] = ['-f', 'mp4']
+                opts['postprocessor_args'] = pp_args
         opts['logger'] = GuiLogger(self.q, self._on_error, self._on_exists)
         opts['progress_hooks'] = [self._hook]
         opts['postprocessor_hooks'] = [self._pp_hook]
@@ -3050,6 +3205,9 @@ class Worker(threading.Thread):
         except Exception as e:
             ok = False
             self.q.put(('log', f'ERROR: {e}'))
+        finally:
+            if self.playback:
+                self.playback.close()
         self.q.put(('finished', ok))
 
 
@@ -6885,11 +7043,14 @@ class App(tk.Tk):
         self.clear_done = tk.BooleanVar()
         hint = ttk.Frame(inner, style='Card.TFrame')
         hint.pack(fill='x', pady=(4, 0))
-        self._url_section = ttk.Label(hint, text='One link per line: videos, playlists or channels',
+        self._url_section = ttk.Label(hint, text='One link per line',
                                       style='CardHint.TLabel')
-        self._url_section.pack(side='left')
+        suno = ttk.Button(hint, text='Suno playback…', command=self._suno_playback)
+        suno.pack(side='right')
+        Tip(suno, 'Save public Suno songs, playlists and profiles with the built-in player')
         self.lbl_overrides = ttk.Label(hint, text='', style='CardActive.TLabel', cursor='hand2')
         self.lbl_overrides.pack(side='right')
+        self._url_section.pack(side='left')
         self.lbl_overrides.bind('<Button-1>', lambda e: self._clear_overrides())
         row = ttk.Frame(inner, style='Card.TFrame')
         row.pack(fill='x', pady=(8, 0))
@@ -7238,7 +7399,53 @@ class App(tk.Tk):
     def _busy(self):
         return bool(self.worker and self.worker.is_alive())
 
-    def _start(self, jobs=None):
+    def _suno_playback(self):
+        urls = self._urls()
+        if self._busy():
+            messagebox.showinfo(APP_NAME, 'Wait for the current downloads to finish first.', parent=self)
+            return
+        if not urls or not all(any(ie.suitable(u) for ie in (SunoIE, SunoPlaylistIE, SunoProfileIE)) for u in urls):
+            messagebox.showinfo(APP_NAME, 'Paste only Suno songs, share links, playlists, albums or public profiles.',
+                                parent=self)
+            return
+        if not all(shutil.which(tool) for tool in ('ffmpeg', 'ffprobe')):
+            messagebox.showerror(APP_NAME, 'Place ffmpeg.exe and ffprobe.exe next to Grabbit.', parent=self)
+            return
+        dialog = tk.Toplevel(self)
+        dialog.title('Suno playback')
+        dialog.transient(self)
+        dialog.resizable(False, False)
+        panel = ttk.Frame(dialog, padding=18)
+        panel.pack(fill='both', expand=True)
+        ttk.Label(panel, text='Save Suno audio', font=('Segoe UI', 13, 'bold')).pack(anchor='w')
+        ttk.Label(panel, text='Grabbit plays public songs silently, one at a time.\n'
+                  'No extension or browser login needed.', justify='left').pack(anchor='w', pady=(4, 14))
+        output = tk.StringVar(dialog, 'Original M4A')
+        speed = tk.StringVar(dialog, '4×')
+        for label, var, choices in (('Format', output, ['Original M4A', 'mp3', 'm4a (AAC)', 'wav', 'flac', 'opus']),
+                                    ('Playback speed', speed, ['4×', '1×'])):
+            row = ttk.Frame(panel)
+            row.pack(fill='x', pady=4)
+            ttk.Label(row, text=label).pack(side='left')
+            ttk.Combobox(row, textvariable=var, values=choices, state='readonly', width=19).pack(side='right')
+        ttk.Label(panel, text='Original M4A keeps the stream codec. Choose MP3 for wider compatibility.',
+                  wraplength=340).pack(anchor='w', pady=8)
+        ttk.Label(panel, text='Save to ' + out_folder(dict(self._collect(), mode='audio')),
+                  wraplength=340).pack(anchor='w', pady=(0, 14))
+        actions = ttk.Frame(panel)
+        actions.pack(fill='x')
+
+        def start():
+            playback = SunoPlayback(int(speed.get()[0]), output.get())
+            dialog.destroy()
+            self._start(playback=playback)
+
+        ttk.Button(actions, text='Save audio', command=start).pack(side='right')
+        ttk.Button(actions, text='Cancel', command=dialog.destroy).pack(side='right', padx=8)
+        dialog.bind('<Escape>', lambda _: dialog.destroy())
+        dialog.grab_set()
+
+    def _start(self, jobs=None, playback=None):
         if self._updating:
             return
         if self._busy():
@@ -7250,6 +7457,8 @@ class App(tk.Tk):
             messagebox.showinfo(APP_NAME, 'Paste at least one URL first.')
             return
         s = self._collect()
+        if playback:
+            s = playback.settings(s)
         if not out_folder(s):
             messagebox.showinfo(APP_NAME, f"Choose a {'n audio' if s['mode'] == 'audio' else ' video'} folder first.")
             return
@@ -7294,16 +7503,21 @@ class App(tk.Tk):
                       f'{GO_EASY_MAX_PARALLEL} at a time (turn off under Options)')
         self.worker = Worker(urls, args, self.q, parallel=n, args_whole=args_whole, clip_confirmed=clip_confirmed,
                              clean_on_cancel=s.get('clean_on_cancel', True),
-                             format_overrides={u: f for u, f in self.format_overrides.items() if u in urls},
+                             format_overrides={} if playback else {u: f for u, f in self.format_overrides.items() if u in urls},
                              item_picks={u: set(ids) for u, ids in self.item_picks.items() if u in urls},
-                             wait_live=bool(s.get('wait_live', True)))
+                             wait_live=not playback and bool(s.get('wait_live', True)), playback=playback)
+        if playback:
+            self.status.set('Starting Suno playback…')
         self.worker.start()
         if not jobs:  # a new batch (retries are re-runs of this one): remember it until it finishes
-            save_pending('batch', urls, self.format_overrides, self.item_picks)
+            save_pending('list' if playback else 'batch', urls, self.format_overrides, self.item_picks)
 
     def _add_to_batch(self):
         """Download pressed while a batch runs (say, a live stream is recording): add the new links to it."""
         w = self.worker
+        if w.playback:
+            self.status.set('Finish or cancel Suno playback before adding downloads.')
+            return
         urls = [u for u in dict.fromkeys(self._urls()) if u not in set(w.urls)]
         if not urls:
             self.status.set('Those links are already downloading — paste new ones to add them')
@@ -7772,7 +7986,7 @@ class App(tk.Tk):
                 pass
         if ok:
             self._url_section.configure(
-                text='One link per line: videos, playlists or channels. You can also drag links here.')
+                text='Paste or drag links here, one per line.')
         return ok
 
     def _on_drop(self, data):
