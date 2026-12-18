@@ -24,6 +24,7 @@ import time
 import tkinter as tk
 import urllib.parse
 from tkinter import filedialog, messagebox, ttk
+from grabbit_media import CoverGrid, Player
 
 FROZEN = getattr(sys, 'frozen', False)
 HERE = os.path.dirname(sys.executable if FROZEN else os.path.abspath(__file__))
@@ -1785,6 +1786,7 @@ class TreeProgressBars:
         self.shown = {}                 # iid -> [outer canvas, inner canvas, signature]
         self.spare = []
         self._pending = False
+        self._animating = False
         for seq in ('<Configure>', '<B1-Motion>', '<ButtonRelease-1>', '<<TreeviewSelect>>', '<Map>'):
             tree.bind(seq, lambda e: self.schedule(), add='+')
         for opt in ('yscrollcommand', 'xscrollcommand'):
@@ -1919,6 +1921,16 @@ class TreeProgressBars:
         outer, inner, old = self.shown[iid]
         if old == sig:
             return
+        if old and old[:4] == sig[:4] and not (faded or done or live) and old[5] + 1 < fw < bw:
+            # Ease the fill between network updates. Keep the actual percentage on the label.
+            fw = old[5] + max(1, (fw - old[5] + 2) // 3)
+            sig = (*sig[:5], fw, *sig[6:])
+            if not self._animating:
+                self._animating = True
+                def advance():
+                    self._animating = False
+                    self.schedule()
+                self.tree.after(24, advance)
         if not old or old[:4] != sig[:4]:
             outer.place(in_=self.tree, x=x, y=y, width=w, height=h)
         outer.configure(background=row_bg)
@@ -2160,10 +2172,16 @@ DEFAULTS = {
     'preview_volume': 50.0,
     'clip_precise': True,
     'dark': True,
+    'accent_choice': 'Classic',
 }
 
 # Colours: a light main area beside a navy settings sidebar, or graphite greys with an orange accent in dark mode.
 # The side_* colours are for the settings sidebar on the left.
+ACCENTS = {'Mint': ('#55dbb2', '#32bb95', '#04735b', '#065642', '#1e403b', '#cef5e8'),
+           'Iris': ('#b6a1ff', '#9884ec', '#6745c4', '#483095', '#373051', '#e8e2fa'),
+           'Sky': ('#70c8ff', '#49a8ec', '#086aa4', '#095589', '#203c54', '#dceffe'),
+           'Rose': ('#ff94b5', '#ed719a', '#ac2858', '#881541', '#512a3a', '#ffe1ed')}
+
 PALETTES = {
     'dark': {
         'bg': '#1a1b1d', 'surface': '#222427', 'hover': '#2e3034', 'field': '#1d1e21',
@@ -5639,15 +5657,22 @@ class LibraryWindow(tk.Toplevel):
         super().__init__(app)
         self.app = app
         p = app.palette
-        self.title('Library')
+        self.title('Grabbit  ·  Media library')
         self.configure(bg=p['bg'])
-        self.geometry(f'960x{min(620, self.winfo_screenheight() - 120)}')
-        self.minsize(700, 340)
+        self.geometry(f'1040x{min(740, self.winfo_screenheight() - 100)}')
+        self.minsize(780, 460)
         self.items, self.shown = [], []
         self._sort = ('when', True)
 
-        outer = ttk.Frame(self, padding=10)
+        outer = ttk.Frame(self, padding=(20, 14))
         outer.pack(fill='both', expand=True)
+        heading = ttk.Frame(outer)
+        heading.pack(fill='x', pady=(0, 12))
+        ttk.Label(heading, text='Media library', style='Title.TLabel').pack(side='left')
+        self.status = tk.StringVar()
+        ttk.Label(heading, textvariable=self.status, style='Hint.TLabel').pack(side='left', padx=14)
+        ttk.Button(heading, text='+  Add files', command=self._import_files).pack(side='right')
+        ttk.Button(heading, text='▶  Play all', style='Accent.TButton', command=self._play_all).pack(side='right', padx=8)
         top = ttk.Frame(outer)
         top.pack(fill='x')
         ttk.Label(top, text='Search').pack(side='left', padx=(0, 6))
@@ -5659,23 +5684,22 @@ class LibraryWindow(tk.Toplevel):
                      state='readonly', width=14).pack(side='left', padx=6)
         self.query.trace_add('write', lambda *_: self._fill())
         self.kind.trace_add('write', lambda *_: self._fill())
+        self.view = ttk.Button(top, text='List view', command=self._toggle_view)
+        self.view.pack(side='right')
+        app.player.bar(outer).pack(side='bottom', fill='x')
 
         bot = ttk.Frame(outer)
-        self.status = tk.StringVar()
-        ttk.Label(bot, textvariable=self.status).pack(side='left')
         ttk.Button(bot, text='Clear library…', command=self._clear_all).pack(side='right')
         ttk.Button(bot, text='Remove', command=self._remove).pack(side='right', padx=6)
         ttk.Button(bot, text='Download again', command=self._again).pack(side='right', padx=(0, 12))
         ttk.Button(bot, text='Show in folder', command=self._show).pack(side='right', padx=6)
-        ttk.Button(bot, text='Open', style='Accent.TButton', command=self._open).pack(side='right')
-        ttk.Label(outer, style='Hint.TLabel',
-                  text='Double-click to play/open · Ctrl/Shift-click to select several · right-click for more · '
-                       '"Remove" only takes it off this list (the file stays)').pack(side='bottom', anchor='w',
-                                                                                    pady=(6, 0))
+        ttk.Button(bot, text='Play', style='Accent.TButton', command=self._play).pack(side='left')
+        ttk.Button(bot, text='Open externally', command=self._open).pack(side='left', padx=6)
         bot.pack(side='bottom', fill='x')
 
-        mid = ttk.Frame(outer)
-        mid.pack(fill='both', expand=True, pady=8)
+        self.content = ttk.Frame(outer)
+        self.content.pack(fill='both', expand=True, pady=10)
+        self.list_view = mid = ttk.Frame(self.content)
         self.tree = ttk.Treeview(mid, columns=[c[0] for c in self.COLS], show='headings', selectmode='extended',
                                  height=5)
         for c, label, w, a in self.COLS:
@@ -5689,13 +5713,55 @@ class LibraryWindow(tk.Toplevel):
         self.tree.configure(yscrollcommand=sb.set)
         self.tree.pack(side='left', fill='both', expand=True)
         sb.pack(side='right', fill='y')
-        self.tree.bind('<Double-1>', lambda e: self._open())
+        self.tree.bind('<Double-1>', lambda e: self._play() if self.tree.identify_row(e.y) else None)
         self.tree.bind('<Button-3>', self._menu)
-        self.tree.bind('<Return>', lambda e: self._open())
+        self.tree.bind('<Return>', lambda e: self._play())
         self.tree.bind('<Delete>', lambda e: self._remove())
+        self.gallery = CoverGrid(self)
+        self.gallery.pack(fill='both', expand=True)
+        self.empty = ttk.Label(self.content, text='Add audio or video files to start your library', style='Head.TLabel')
         app._set_titlebar(self)
         ent.focus_set()
         self.reload()
+
+    def _toggle_view(self):
+        grid = bool(self.gallery.winfo_manager())
+        (self.gallery if grid else self.list_view).pack_forget()
+        (self.list_view if grid else self.gallery).pack(fill='both', expand=True)
+        self.view.configure(text='Grid view' if grid else 'List view')
+        self.empty.lift()
+
+    def _import_files(self):
+        paths = filedialog.askopenfilenames(parent=self, title='Add files to library',
+                                            filetypes=[('Media', ' '.join('*.' + ext for ext in sorted(MEDIA_EXTS)))])
+        if not paths:
+            return
+        known = {os.path.normcase(os.path.normpath(e['path'])) for e in self.items}
+        for path in paths:
+            path = os.path.abspath(path)
+            if os.path.normcase(path) not in known:
+                library_add({'path': path, 'title': os.path.splitext(os.path.basename(path))[0],
+                             'site': 'Local', 't': int(time.time())})
+                known.add(os.path.normcase(path))
+        self.query.set('')
+        self.kind.set('Everything')
+        self.reload()
+
+    def _play_all(self):
+        items = [e for e in self.shown if not e['_missing']]
+        if items:
+            self.app.player.play(items[0], items)
+        else:
+            self.status.set('No playable files in this view')
+
+    def _play(self):
+        selected = self._sel()
+        if not selected:
+            return self._play_all()
+        if selected[0]['_missing']:
+            self.status.set('File moved or deleted')
+            return
+        self.app.player.play(selected[0], selected if len(selected) > 1 else self.shown)
 
     def reload(self):
         self.items = library_load()
@@ -5733,9 +5799,17 @@ class LibraryWindow(tk.Toplevel):
         for c, label, *_ in self.COLS:
             self.tree.heading(c, text=label + ((' ▼' if desc else ' ▲') if c == col else ''))
         total, missing = len(self.items), sum(e['_missing'] for e in self.items)
-        self.status.set((f'{len(rows)} of {total}' if len(rows) != total else f'{total} download{"s" if total != 1 else ""}')
+        self.status.set((f'{len(rows)} of {total}' if len(rows) != total else f'{total} file{"s" if total != 1 else ""}')
                         + (f' · {missing} file{"s" if missing != 1 else ""} moved or deleted' if missing else '')
-                        if total else 'Nothing downloaded yet — finished downloads show up here.')
+                        if total else 'No files yet')
+        self.gallery.canvas.yview_moveto(0)
+        self.gallery.layout()
+        if rows:
+            self.empty.place_forget()
+        else:
+            self.empty.configure(text='No matches' if total else 'Add audio or video files to start your library')
+            self.empty.place(relx=0.5, rely=0.5, anchor='center')
+            self.empty.lift()
 
     def _sort_by(self, col):
         cur, desc = self._sort
@@ -5798,8 +5872,9 @@ class LibraryWindow(tk.Toplevel):
             messagebox.showerror(APP_NAME, f'Could not update the library:\n{e}', parent=self)
         self.reload()
 
-    def _menu(self, ev):
-        iid = self.tree.identify_row(ev.y)
+    def _menu(self, ev, iid=None):
+        if iid is None:
+            iid = self.tree.identify_row(ev.y)
         if not iid:
             return
         if iid not in self.tree.selection():
@@ -5808,7 +5883,8 @@ class LibraryWindow(tk.Toplevel):
         p = self.app.palette
         m = tk.Menu(self, tearoff=0, background=p['surface'], foreground=p['fg'],
                     activebackground=p['accent'], activeforeground=p['on_accent'])
-        m.add_command(label='Open', command=self._open, state='disabled' if e['_missing'] else 'normal')
+        m.add_command(label='Play', command=self._play, state='disabled' if e['_missing'] else 'normal')
+        m.add_command(label='Open externally', command=self._open, state='disabled' if e['_missing'] else 'normal')
         m.add_command(label='Show in folder', command=self._show)
         m.add_command(label='Download again', command=self._again, state='normal' if e.get('url') else 'disabled')
         m.add_separator()
@@ -6436,6 +6512,7 @@ class App(tk.Tk):
         self._col_widths = {}
         self._skipped = 0
         self.tray = Tray(self)
+        self.player = Player(self)
         self._load_settings()
         self.palette = PALETTES['dark' if self.settings.get('dark', True) else 'light']
         self._style()
@@ -6531,7 +6608,13 @@ class App(tk.Tk):
         return self._icons[key]
 
     def _apply_theme(self):
-        p = self.palette = PALETTES['dark' if self.dark.get() else 'light']
+        p = self.palette = PALETTES['dark' if self.dark.get() else 'light'].copy()
+        choice = self.accent_choice.get()
+        if choice in ACCENTS:
+            bright, hover, deep, dark_hover, tint, light_tint = ACCENTS[choice]
+            color = bright if self.dark.get() else deep
+            p.update(accent=color, accent_text=color, side_accent=bright, chip_on=tint,
+                     accent_hover=hover if self.dark.get() else dark_hover, select=tint if self.dark.get() else light_tint)
         st = ttk.Style(self)
         st.configure('.', background=p['bg'], foreground=p['fg'], fieldbackground=p['field'],
                      bordercolor=p['border'], darkcolor=p['bg'], lightcolor=p['bg'],
@@ -6663,6 +6746,7 @@ class App(tk.Tk):
                                 highlightthickness=0, relief='flat', borderwidth=2)
         self._links_card.configure(background=p['surface'], highlightbackground=p['accent'],
                                    highlightcolor=p['accent'])
+        self.links_pane.configure(background=p['border'])
         self._list_card.configure(background=p['border'])
         self.log.configure(background=p['field'], foreground=p['fg'], insertbackground=p['fg'],
                            selectbackground=p['select'], selectforeground=p['fg'],
@@ -6670,7 +6754,16 @@ class App(tk.Tk):
                            highlightcolor=p['accent'], relief='flat', borderwidth=4)
         self.log.tag_configure('warn', foreground=p['warn'])
         self.log.tag_configure('err', foreground=p['err'])
+        self.url_text.tag_configure('duplicate', foreground=p['warn'], background=p['select'])
         self.tree.tag_configure('done', foreground=p['fg'])
+        self.tree.tag_configure('queued', foreground=p['muted'])
+        self.tree.tag_configure('processing', foreground=p['accent_text'])
+        library = getattr(self, '_library_win', None)
+        if library is not None and library.winfo_exists():
+            library.configure(bg=p['bg'])
+            library.tree.tag_configure('missing', foreground=p['muted'])
+            library.gallery.schedule()
+            self._set_titlebar(library)
         self.tree.tag_configure('skip', foreground=p['muted'])
         self.tree.tag_configure('err', foreground=p['err'])
         # icons in the current colours
@@ -6878,6 +6971,7 @@ class App(tk.Tk):
                   style='Brand.TLabel').pack(side='left')
         del logo
         self.dark = tk.BooleanVar()
+        self.accent_choice = tk.StringVar()
         self.btn_theme = icon_button(brand, 'moon', 'Dark mode', 'Dark mode on or off', self._flip_theme)
         self.btn_theme.pack(side='right')
         if self.btn_theme in [b for b, _, _ in self._icon_buttons]:  # its icon follows the theme, not a list entry
@@ -7074,11 +7168,26 @@ class App(tk.Tk):
 
         # ===== Main area (right): search, links, downloads =====
         main = ttk.Frame(outer, padding=(18, 14, 18, 12))
+        self.main = main
         main.pack(side='left', fill='both', expand=True)
+        self.player_bar = self.player.bar(main)
         self.banner = tk.Frame(main)  # 'update available' strip, shown when needed
         sbar = ttk.Frame(main)
         self._first_section = sbar
         sbar.pack(fill='x', pady=(0, 10))
+        self.sidebar_button = ttk.Button(sbar, text='☰', width=3, command=self._sidebar)
+        self.sidebar_button.pack(side='left', padx=(0, 10))
+        Tip(self.sidebar_button, 'Show or hide the settings sidebar')
+        ttk.Button(sbar, text='Library', command=self._open_library).pack(side='right', padx=(8, 0))
+        self.view_button = ttk.Menubutton(sbar, text='View')
+        view = tk.Menu(self.view_button, tearoff=False)
+        view.add_command(label='Toggle settings sidebar', command=self._sidebar)
+        view.add_checkbutton(label='Dark mode', variable=self.dark, command=self._toggle_theme)
+        view.add_separator()
+        for color in ('Classic', *ACCENTS):
+            view.add_radiobutton(label=color, value=color, variable=self.accent_choice, command=self._toggle_theme)
+        self.view_button.configure(menu=view)
+        self.view_button.pack(side='right', padx=(8, 0))
         self.search_query = tk.StringVar()
         sico = ttk.Label(sbar, text='Search')
         sico.pack(side='left', padx=(0, 6))
@@ -7093,35 +7202,49 @@ class App(tk.Tk):
         self._search_win = None
 
         # -- Links card
-        card = tk.Frame(main, highlightthickness=1, borderwidth=0)
-        card.pack(fill='x')
+        self.links_pane = tk.PanedWindow(main, orient='vertical', sashwidth=8, sashrelief='flat',
+                                        borderwidth=0, opaqueresize=True)
+        self.links_pane.pack(fill='both', expand=True)
+        card = tk.Frame(self.links_pane, highlightthickness=1, borderwidth=0)
+        self.links_pane.add(card, stretch='never')
         self._links_card = card
         inner = ttk.Frame(card, style='Card.TFrame', padding=(10, 8, 10, 8))
-        inner.pack(fill='both', expand=True)
         self.url_text = tk.Text(inner, height=4, wrap='none', font=('Consolas', 10), undo=True)
-        self.url_text.pack(fill='x')
+        link_scroll = ttk.Scrollbar(card, orient='vertical', command=self.url_text.yview)
+        link_scroll.pack(side='right', fill='y')
+        inner.pack(side='left', fill='both', expand=True)
+        self.url_text.configure(yscrollcommand=link_scroll.set)
         self.watch_clipboard = tk.BooleanVar()
         self.preview_volume = tk.DoubleVar()  # used by the Preview & clip window
         self.clear_done = tk.BooleanVar()
         hint = ttk.Frame(inner, style='Card.TFrame')
-        hint.pack(fill='x', pady=(4, 0))
         self._url_section = ttk.Label(hint, text='One link per line',
                                       style='CardHint.TLabel')
         self.lbl_overrides = ttk.Label(hint, text='', style='CardActive.TLabel', cursor='hand2')
         self.lbl_overrides.pack(side='right')
         self._url_section.pack(side='left')
+        self.link_summary = ttk.Label(hint, style='CardActive.TLabel')
+        self.link_summary.pack(side='left', padx=10)
+        self.url_text.bind('<<Modified>>', self._count_links)
         self.lbl_overrides.bind('<Button-1>', lambda e: self._clear_overrides())
         row = ttk.Frame(inner, style='Card.TFrame')
-        row.pack(fill='x', pady=(8, 0))
+        row.pack(side='bottom', fill='x', pady=(8, 0))
+        hint.pack(side='bottom', fill='x', pady=(4, 0))
+        self.url_text.pack(fill='both', expand=True)
         btns = ttk.Frame(row, style='Card.TFrame')
-        ttk.Button(btns, text='Paste', command=self._paste).pack(side='left')
-        ttk.Button(btns, text='Clear', command=lambda: self.url_text.delete('1.0', 'end')).pack(side='left', padx=(6, 0))
-        ttk.Button(btns, text='From file…', command=self._load_urls).pack(side='left', padx=(6, 0))
-        ttk.Button(btns, text='Formats…', command=self._open_formats).pack(side='left', padx=(6, 0))
-        ttk.Button(btns, text='Pick items…', command=self._open_picker).pack(side='left', padx=(6, 0))
-        suno = ttk.Button(btns, text='Suno playback…', command=self._suno_playback)
+        ttk.Button(btns, text='Paste', width=6, command=self._paste).pack(side='left')
+        ttk.Button(btns, text='Clear', width=6, command=lambda: self.url_text.delete('1.0', 'end')).pack(side='left', padx=(6, 0))
+        ttk.Button(btns, text='From file…', width=-7, command=self._load_urls).pack(side='left', padx=(6, 0))
+        ttk.Button(btns, text='Formats…', width=-7, command=self._open_formats).pack(side='left', padx=(6, 0))
+        ttk.Button(btns, text='Pick items…', width=-7, command=self._open_picker).pack(side='left', padx=(6, 0))
+        suno = ttk.Button(btns, text='Suno playback…', width=-7, command=self._suno_playback)
         suno.pack(side='left', padx=(6, 0))
         Tip(suno, 'Choose the audio format and playback speed for Suno links')
+        self.expand_links = ttk.Button(btns, text='Expand', command=self._expand_links, width=9)
+        self.expand_links.pack(side='left', padx=(6, 0))
+        Tip(self.expand_links, 'Resize the links box or drag the divider below it')
+        for button in btns.winfo_children():
+            button.configure(padding=(5, 5))
         checks = ttk.Frame(row, style='Card.TFrame')
         c = ttk.Checkbutton(checks, text='Watch clipboard', variable=self.watch_clipboard,
                             command=self._on_watch_toggle, style='Card.TCheckbutton')
@@ -7134,8 +7257,10 @@ class App(tk.Tk):
         self._wrap_row(row, btns, checks)
 
         # -- Downloads header and buttons
-        bar = ttk.Frame(main)
-        bar.pack(fill='x', pady=(14, 8))
+        downloads = ttk.Frame(self.links_pane)
+        self.links_pane.add(downloads, stretch='always', minsize=round(230 * self._ui_scale))
+        bar = ttk.Frame(downloads)
+        bar.pack(fill='x', pady=(6, 8))
         ttl = ttk.Frame(bar)
         ttk.Label(ttl, text='Downloads', style='Title.TLabel').pack(side='left')
         self.status = tk.StringVar(value='Ready')
@@ -7157,7 +7282,7 @@ class App(tk.Tk):
         self._wrap_row(bar, ttl, acts)
 
         # -- Queue + log
-        pane = ttk.PanedWindow(main, orient='vertical')
+        pane = ttk.PanedWindow(downloads, orient='vertical')
         pane.pack(fill='both', expand=True)
 
         lc = tk.Frame(pane, borderwidth=0, highlightthickness=0, padx=1, pady=1)  # 1px border around the list
@@ -7214,12 +7339,65 @@ class App(tk.Tk):
         self.log.pack(side='left', fill='both', expand=True)
         ls.pack(side='right', fill='y')
         pane.add(lf, weight=1)
+        self._links_normal = None
+        card.bind('<Configure>', self._sync_links_height)
+        row.bind('<Configure>', self._sync_links_height, add='+')
         if _icon_png('search', '#000000', 8) is not None:
             self._search_icon_label.configure(text='', compound='image')
             self._icon_buttons.append((self._search_icon_label, 'search', 'muted'))
 
         self.bind('<Control-Return>', lambda e: self._start())
         self._add_tips()
+
+    def show_player(self):
+        if not self.player_bar.winfo_manager():
+            self.player_bar.pack(side='bottom', fill='x', before=self.links_pane)
+
+    def hide_player(self):
+        self.player_bar.pack_forget()
+
+    def _sidebar(self):
+        if self._side_holder.winfo_manager():
+            self._side_holder.pack_forget()
+        else:
+            self._side_holder.pack(side='left', fill='y', before=self.main)
+
+    def _sync_links_height(self, event):
+        # Leave room for the toolbar even when the checkboxes wrap to a second line.
+        card = self._links_card
+        normal = card.winfo_reqheight()
+        if normal != self._links_normal:
+            extra = card.winfo_height() - self._links_normal if self._links_normal else 0
+            self._links_normal = normal
+            minimum = normal - self.url_text.winfo_reqheight() // 2
+            self.links_pane.paneconfigure(card, minsize=minimum)
+            self.links_pane.sash_place(0, 0, normal + extra)
+        expanded = card.winfo_height() > normal + 4
+        self.expand_links.configure(text='Collapse' if expanded else 'Expand')
+
+    def _expand_links(self):
+        height = self._links_card.winfo_reqheight()
+        if self._links_card.winfo_height() <= height + 4:
+            height = max(height + self.url_text.winfo_reqheight(), self.links_pane.winfo_height() // 2)
+        self.links_pane.sash_place(0, 0, height)
+
+    def _count_links(self, event=None):
+        box = self.url_text
+        if not box.edit_modified():
+            return
+        box.edit_modified(False)
+        box.tag_remove('duplicate', '1.0', 'end')
+        seen, duplicates = set(), 0
+        for index, line in enumerate(box.get('1.0', 'end-1c').splitlines(), 1):
+            url = line.strip()
+            if not url or url.startswith('#'):
+                continue
+            if url in seen:
+                duplicates += 1
+                box.tag_add('duplicate', f'{index}.0', f'{index}.end')
+            seen.add(url)
+        self.link_summary.configure(text=(f'{len(seen)} unique · {duplicates} repeated' if duplicates else
+                                          f'{len(seen)} link{"s" if len(seen) != 1 else ""}') if seen else '')
 
     def _add_tips(self):
         """Give every button, checkbox and switch in the main window a tooltip (the ones made above keep theirs)."""
@@ -7263,8 +7441,24 @@ class App(tk.Tk):
         fit(True)
 
     # ---------- thumbnails in the downloads list ----------
-    def _want_thumb(self, iid, url):
+    def _want_thumb(self, iid, url, page=None):
         """Fetch a row's thumbnail in the background (once per row); it shows up when it arrives."""
+        if page and iid not in self.row_imgs and self._thumb_blank is not None:
+            try:
+                from PIL import Image, ImageDraw, ImageFont, ImageTk
+                host = urllib.parse.urlsplit(page).hostname or ''
+                site = host.removeprefix('www.').split('.')[0].upper()
+                if site:
+                    labels = {'YOUTUBE': 'YT', 'YOUTU': 'YT', 'SOUNDCLOUD': 'SC', 'TWITCH': 'TW'}
+                    label = labels.get(site, site[:2])
+                    color = {'YT': '#b52b3d', 'SC': '#af5016', 'TW': '#6444bc'}.get(label, '#305875')
+                    badge = Image.new('RGB', (THUMB_W, THUMB_H), color)
+                    ImageDraw.Draw(badge).text((THUMB_W//2, THUMB_H//2), label, fill='white', anchor='mm',
+                                               font=ImageFont.load_default(size=14))
+                    self.row_imgs[iid] = ImageTk.PhotoImage(badge, master=self)
+                    self.tree.item(iid, image=self.row_imgs[iid])
+            except (ValueError, TypeError, ImportError, OSError):
+                pass
         if not url or self._thumb_blank is None or iid in self._thumb_asked or not str(url).startswith('http'):
             return
         self._thumb_asked.add(iid)
@@ -7395,6 +7589,7 @@ class App(tk.Tk):
             had = set(self._urls())
             cur = self.url_text.get('1.0', 'end').strip()
             self.url_text.insert('end', ('\n' if cur else '') + text)
+            self.url_text.yview_moveto(1)
             self._maybe_pick([u for u in self._urls() if u not in had])
 
     def _load_urls(self):
@@ -7751,6 +7946,8 @@ class App(tk.Tk):
         urls = [self.row_urls[i] for i in sel if self.row_urls.get(i)]
         failed = [i for i in sel if i in self.row_jobs]
         many = len(sel) > 1
+        if has_file and not many and os.path.splitext(path)[1][1:].lower() in MEDIA_EXTS:
+            m.add_command(label='Play in Grabbit', command=lambda: self._play_path(path))
         m.add_command(label='Open file', command=lambda: open_path(path),
                       state='normal' if has_file and not many else 'disabled')
         m.add_command(label='Show in folder', command=lambda: self._show_in_folder(path),
@@ -7777,6 +7974,10 @@ class App(tk.Tk):
         finally:
             m.grab_release()
 
+    def _play_path(self, path):
+        entry = {'path': path, '_audio': os.path.splitext(path)[1][1:].lower() in AUDIO_EXTS}
+        self.player.play(entry, [entry])
+
     def _open_row(self, _e):
         sel = self.tree.selection()
         if sel and sel[0] in self.row_paths:
@@ -7798,6 +7999,7 @@ class App(tk.Tk):
         was = load_pending() or {}
         urls = self._urls() + (was.get('urls', []) if busy else [])
         save_pending('batch' if busy else 'list', urls, self.format_overrides, self.item_picks)
+        self.player.stop()
         self.tray.stop()
         self.destroy()
 
@@ -8177,6 +8379,7 @@ class App(tk.Tk):
             messagebox.showerror(APP_NAME, f'Could not start the updater:\n{e}', parent=self)
             return
         self._save_settings()
+        self.player.stop()
         self.tray.stop()  # a tray icon left running would keep Grabbit open, and the update could not finish
         self.destroy()
 
@@ -8209,7 +8412,9 @@ class App(tk.Tk):
                     self._set_row_thumb(*data)
                 elif kind == 'queued':
                     iid = self._row(data['key'], data['title'])
-                    self._want_thumb(iid, data.get('thumb'))
+                    self.tree.item(iid, tags=('queued',))
+                    self.tree.set(iid, 'progress', '')
+                    self._want_thumb(iid, data.get('thumb'), data.get('url'))
                     self.tree.set(iid, 'status', 'Queued')
                     if data.get('url'):
                         self.row_urls.setdefault(iid, data['url'])
@@ -8256,7 +8461,7 @@ class App(tk.Tk):
                         self.tree.set(iid, 'status', 'Stopping – keeping the recording')
                 elif kind == 'progress' and data.get('live') and data['status'] == 'downloading':
                     iid = self._row(data['key'], data['title'])
-                    self._want_thumb(iid, data.get('thumb'))
+                    self._want_thumb(iid, data.get('thumb'), data.get('url'))
                     if data.get('url'):
                         self.row_urls[iid] = data['url']
                     self.tree.set(iid, 'progress', f'● LIVE {_clock(data.get("elapsed"))}')
@@ -8267,11 +8472,12 @@ class App(tk.Tk):
                                   else 'Recording live')
                 elif kind == 'progress':
                     iid = self._row(data['key'], data['title'])
-                    self._want_thumb(iid, data.get('thumb'))
+                    self._want_thumb(iid, data.get('thumb'), data.get('url'))
                     if data.get('url'):
                         self.row_urls[iid] = data['url']
                     st = data['status']
                     if st == 'downloading':
+                        self.tree.item(iid, tags=())
                         pct = data['pct']
                         if pct is None and data['fragment'][1]:
                             fi, fc = data['fragment']
@@ -8298,6 +8504,7 @@ class App(tk.Tk):
                     name = (data['pp'] or '').replace('FFmpeg', '').replace('PP', '') or 'Processing'
                     if data['pp'] != 'MoveFiles':
                         self.tree.set(iid, 'status', f'Processing ({name})')
+                        self.tree.item(iid, tags=('processing',))
                     self.tree.set(iid, 'speed', '')
                     self.tree.set(iid, 'eta', '')
                 elif kind == 'skipped':

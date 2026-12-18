@@ -24,12 +24,12 @@ set "VPY=%~dp0.build-venv\Scripts\python.exe"
 "%VPY%" -m pip install --upgrade pip --quiet
 
 echo [2/4] Installing yt-dlp, its dependencies, Deno, curl_cffi and PyInstaller...
-"%VPY%" -m pip install --upgrade "yt-dlp[default,deno,curl-cffi]" tkinterdnd2 pillow pystray playwright pyinstaller --quiet || goto :fail
+"%VPY%" -m pip install --upgrade "yt-dlp[default,deno,curl-cffi]" tkinterdnd2 pillow pystray playwright ffpyplayer pyinstaller --quiet || goto :fail
 
 echo [3/4] Building the .exe (this takes a minute or two)...
 "%VPY%" -m PyInstaller --noconfirm --clean --onefile --windowed ^
   --name "Grabbit" --icon "%~dp0assets\grabbit.ico" --add-data "%~dp0assets;assets" --distpath "App" --workpath ".build" --specpath ".build" --hidden-import pystray._win32 --collect-all tkinterdnd2 ^
-  "%~dp0ytdlp_gui.py" || goto :fail
+  --additional-hooks-dir hooks "%~dp0ytdlp_gui.py" || goto :fail
 
 echo [4/4] Putting FFmpeg and Deno next to the .exe...
 for /r ".build-venv" %%F in (deno.exe) do if exist "%%F" copy /y "%%F" "App\" >nul

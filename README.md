@@ -10,9 +10,18 @@ A desktop downloader for Windows built on [yt-dlp](https://github.com/yt-dlp/yt-
 - Search YouTube, YouTube Music and SoundCloud from inside the app
 - Pick an exact quality per link, see the file name before you download
 - Pick which songs or videos to get from a playlist, album or channel
-- A library of everything you've downloaded, and unfinished downloads come back after a restart
+- A media library with cover art, local file import, audio and video playback, shuffle and repeat
+- Unfinished downloads come back after a restart
 - Convert files on your computer (pull the audio out of a video, change formats)
 - Clipboard watching, drag and drop, dark mode, tray notifications, automatic updates
+
+## Browse and play
+
+Open **Library** to browse covers or switch to the sortable list. **Add files** includes local audio and video without copying them. Double-click a tile to play, or filter the collection and choose **Play all**. Ctrl-click multiple items and press **Play** to queue just those files. **Remove** only removes the library entry.
+
+The player stays available below the download queue when you close the library. Double-click a playing video for full screen and press Esc to return. Right-click a completed download to **Play in Grabbit** or open it externally.
+
+Use **View** to change the accent or hide the sidebar. Drag the divider above **Downloads** to resize the links panel, or click **Expand** beside **Suno playback…**. Repeated links are highlighted and counted.
 
 ## Save a Suno song
 
@@ -37,4 +46,4 @@ Download **Grabbit-windows.zip** from the [Releases](../../releases/latest) page
 Every release lists what changed. The app updates itself from inside (**Update now**), and a new build with the latest yt-dlp is made every week.
 
 ## Run from source
-`pip install "yt-dlp[default]" pillow pystray playwright` then `python ytdlp_gui.py` (Python 3.11+), or build the .exe yourself with `build_exe.bat`.
+`pip install "yt-dlp[default]" pillow pystray playwright ffpyplayer` then `python ytdlp_gui.py` (Python 3.11+), or build the .exe yourself with `build_exe.bat`. Keep `grabbit_media.py` alongside `ytdlp_gui.py`. The library uses FFmpeg to read embedded cover art and video stills.
